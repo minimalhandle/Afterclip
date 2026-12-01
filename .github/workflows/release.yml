@@ -1,17 +1,19 @@
 # Builds a release when a version tag is pushed, and leaves it as a draft on GitHub to read over and publish.
 #
-#   1. Set the version in package.json, src-tauri/tauri.conf.json and src-tauri/Cargo.toml, and write its
-#      "## <version>" section in CHANGELOG.md. Commit to main and push.
+#   1. Set the version in package.json, src-tauri/tauri.conf.json and src-tauri/Cargo.toml. Commit to main
+#      and push. A "## <version>" section in CHANGELOG.md is optional: Claude writes the patch notes from the
+#      diff since the last release, and keeps anything already in that section as hints.
 #   2. git tag v1.8.0 && git push origin v1.8.0
-#   3. When the run finishes, open the draft under Releases, add the one-line summary and group What's new
-#      into sections, then Publish. Existing copies only see the update once it's published, because the
-#      updater reads latest.json from the latest published release.
+#   3. When the run finishes, read over the draft under Releases and Publish. Existing copies only see the
+#      update once it's published, because the updater reads latest.json from the latest published release.
+#   4. node scripts/write-changelog.js --pull v1.8.0, then commit CHANGELOG.md, so it matches what shipped.
 #
 # Setup, once: Settings > Environments > New environment "release". Under it, add the secret
 # AFTERCLIP_UPDATER_KEY with the whole contents of %USERPROFILE%\.afterclip\updater.key, and
 # AFTERCLIP_UPDATER_KEY_PASSWORD if the key has a password. Optionally, add yourself as a required reviewer
 # so no run can use the key until you approve it. AFTERCLIP_SIGN_COMMAND (see scripts/codesign.js) turns on
-# code signing once there's a signing service the runner can reach.
+# code signing once there's a signing service the runner can reach. ANTHROPIC_API_KEY, an Anthropic API
+# key, lets Claude write the patch notes (scripts/write-changelog.js).
 name: Release
 
 on:
@@ -74,6 +76,13 @@ jobs:
           }
           throw 'npm ci failed 3 times'
 
+      # Before the build: the app carries this version's CHANGELOG.md section, and latest.json repeats it.
+      - name: Write the patch notes
+        env:
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          GITHUB_TOKEN: ${{ github.token }}
+        run: node scripts/write-changelog.js --notes-out "${{ runner.temp }}/release-notes.json"
+
       - name: Build the signed installer
         shell: pwsh
         env:
@@ -114,12 +123,13 @@ jobs:
           SIGNED: ${{ secrets.AFTERCLIP_SIGN_COMMAND != '' }}
         run: |
           $ver = $env:VERSION
-          $log = (Get-Content CHANGELOG.md -Raw -Encoding utf8) -replace "`r`n", "`n"
-          $m = [regex]::Match($log, "(?ms)^## $([regex]::Escape($ver))[ \t]*\n(.*?)(?=^## |\z)")
-          if (-not $m.Success -or -not $m.Groups[1].Value.Trim()) { throw "CHANGELOG.md has no section for $ver" }
+          $n = Get-Content (Join-Path $env:RUNNER_TEMP 'release-notes.json') -Raw -Encoding utf8 | ConvertFrom-Json
+          $list = { param($items) ($items | ForEach-Object { "- $_" }) -join "`n" }
+          $whatsNew = ($n.whats_new | ForEach-Object { "### $($_.heading)`n`n" + (& $list $_.items) }) -join "`n`n"
+          $fixes = if ($n.fixes.Count) { "`n## Fixes`n`n" + (& $list $n.fixes) + "`n" } else { '' }
           $smartScreen = if ($env:SIGNED -eq 'true') { '' } else { "`nThe installer isn't code-signed yet, so Windows may show a SmartScreen warning. Choose **More info**, then **Run anyway**.`n" }
           $notes = @"
-          <!-- Before publishing: replace this with a one-line summary, and group What's new into sections and Fixes. -->
+          $($n.summary)
 
           ## Install
 
@@ -130,9 +140,8 @@ jobs:
           $smartScreen
           ## What's new
 
-          $($m.Groups[1].Value.Trim())
-
-          Built by [this run]($env:GITHUB_SERVER_URL/$env:GITHUB_REPOSITORY/actions/runs/$env:GITHUB_RUN_ID) from $($env:GITHUB_SHA.Substring(0, 7)).
+          $whatsNew
+          $fixes
           "@
           $notesFile = Join-Path $env:RUNNER_TEMP 'notes.md'
           Set-Content -LiteralPath $notesFile -Value $notes -Encoding utf8NoBOM

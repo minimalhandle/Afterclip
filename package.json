@@ -19,6 +19,7 @@
     "brand": "node scripts/build-brand.js && tauri icon branding/afterclip-icon-1024.png -o src-tauri/icons"
   },
   "devDependencies": {
+    "@anthropic-ai/sdk": "^1.15.0",
     "@tauri-apps/cli": "^2.12.4",
     "ffmpeg-static": "^5.2.0",
     "ws": "^8.18.0"
