@@ -4,7 +4,9 @@
 //   - the "## <version>" section of CHANGELOG.md, which the app shows after updating and puts in latest.json
 //   - the GitHub release notes: a one-line summary, What's new in sections, and Fixes (to --notes-out)
 // Any notes already in this version's section are kept as hints, so nothing written by hand is lost.
-// Needs ANTHROPIC_API_KEY. The release workflow runs it before building; it changes CHANGELOG.md only on disk.
+// It runs Claude Code (a dev dependency) with read-only tools, signed in with your Claude subscription:
+// CLAUDE_CODE_OAUTH_TOKEN from `claude setup-token` on GitHub, or your existing Claude Code login locally.
+// The release workflow runs it before building; it changes CHANGELOG.md only on disk.
 //
 //   node scripts/write-changelog.js --pull v1.8.0
 // copies a published release's patch notes (from its latest.json) into CHANGELOG.md, so the repository
@@ -105,10 +107,43 @@ Style, as in the examples:
 - fixes: one item per bug fixed, also allowed a bold lead-in.
 - summary: one sentence, "Afterclip <version> ..." naming the two or three biggest changes.
 
+You may open files in the repository (Read, Grep, Glob) to check a name or what a change does; the diff is usually enough. Answer only with the requested JSON.
+
 Don't invent anything the diff doesn't show. When unsure what a change does for a user, describe it modestly rather than guessing.`;
 
+/** Runs Claude Code once, non-interactively, and returns its structured answer. */
+function askClaude(system, prompt) {
+  const cli = path.join(root, 'node_modules', '@anthropic-ai', 'claude-code', 'cli-wrapper.cjs');
+  if (!fs.existsSync(cli)) throw new Error('Claude Code is not installed. Run npm ci first.');
+  const args = [
+    cli, '-p', 'Write the patch notes from the material on stdin.',
+    '--model', MODEL,
+    '--output-format', 'json',
+    '--json-schema', JSON.stringify(SCHEMA),
+    '--append-system-prompt', system,
+    // Read-only: it may open repository files to check names and details, nothing else.
+    '--tools', 'Read,Grep,Glob',
+    '--allowedTools', 'Read', 'Grep', 'Glob',
+    '--permission-mode', 'dontAsk',
+    '--strict-mcp-config',
+    '--no-session-persistence',
+    '--max-turns', '40',
+  ];
+  let out;
+  try {
+    out = execFileSync(process.execPath, args, { cwd: root, input: prompt, encoding: 'utf8', maxBuffer: 64 * 1024 * 1024, stdio: ['pipe', 'pipe', 'inherit'] });
+  } catch (err) {
+    // Claude Code prints failures such as a missing sign-in as its result.
+    const reply = err.stdout ? (() => { try { return JSON.parse(err.stdout).result; } catch { return err.stdout; } })() : '';
+    throw new Error(`Claude Code failed: ${String(reply || err.message).slice(0, 500)}`);
+  }
+  const reply = JSON.parse(out);
+  if (reply.is_error || !reply.structured_output) throw new Error(`Claude Code gave no patch notes: ${String(reply.result ?? '').slice(0, 500)}`);
+  console.log(`Claude Code finished in ${reply.num_turns ?? '?'} turns`);
+  return reply.structured_output;
+}
+
 async function write(notesOut) {
-  if (!process.env.ANTHROPIC_API_KEY) throw new Error('ANTHROPIC_API_KEY is not set.');
   const { version, repo } = repository();
   const tag = `v${version}`;
   const previous = git('describe', '--tags', '--abbrev=0', '--match', 'v*', '--exclude', tag, 'HEAD');
@@ -136,24 +171,8 @@ async function write(notesOut) {
   ];
 
   console.log(`Sending ${diff.length} characters of diff and ${commits.split('\n').length} lines of commit messages`);
-  const Anthropic = require('@anthropic-ai/sdk').default;
-  const client = new Anthropic();
-  const stream = client.beta.messages.stream({
-    model: MODEL,
-    max_tokens: 64000,
-    betas: ['server-side-fallback-2026-07-01'],
-    fallbacks: 'default',
-    thinking: { type: 'adaptive' },
-    output_config: { effort: 'high', format: { type: 'json_schema', schema: SCHEMA } },
-    system: INSTRUCTIONS,
-    messages: [{ role: 'user', content: parts.join('\n\n') }],
-  });
-  const message = await stream.finalMessage();
-  if (message.stop_reason !== 'end_turn') throw new Error(`Claude stopped early (${message.stop_reason}). Nothing was written.`);
-  const text = message.content.filter((b) => b.type === 'text').map((b) => b.text).join('');
-  const notes = JSON.parse(text);
-  if (!notes.changelog.length) throw new Error('Claude found no changes to write up. Nothing was written.');
-  console.log(`${message.model}: ${message.usage.input_tokens} tokens in, ${message.usage.output_tokens} out`);
+  const notes = askClaude(INSTRUCTIONS, parts.join('\n\n'));
+  if (!notes.changelog?.length) throw new Error('Claude found no changes to write up. Nothing was written.');
 
   const body = notes.changelog.map((item) => `- ${item.replace(/^-\s+/, '').replace(/\s*\n\s*/g, ' ').trim()}`).join('\n');
   fs.writeFileSync(changelogPath, writeSection(changelog, version, body));

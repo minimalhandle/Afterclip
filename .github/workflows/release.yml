@@ -12,8 +12,9 @@
 # AFTERCLIP_UPDATER_KEY with the whole contents of %USERPROFILE%\.afterclip\updater.key, and
 # AFTERCLIP_UPDATER_KEY_PASSWORD if the key has a password. Optionally, add yourself as a required reviewer
 # so no run can use the key until you approve it. AFTERCLIP_SIGN_COMMAND (see scripts/codesign.js) turns on
-# code signing once there's a signing service the runner can reach. ANTHROPIC_API_KEY, an Anthropic API
-# key, lets Claude write the patch notes (scripts/write-changelog.js).
+# code signing once there's a signing service the runner can reach. CLAUDE_CODE_OAUTH_TOKEN, from running
+# `claude setup-token`, lets Claude Code write the patch notes on your Claude subscription
+# (scripts/write-changelog.js).
 name: Release
 
 on:
@@ -79,7 +80,7 @@ jobs:
       # Before the build: the app carries this version's CHANGELOG.md section, and latest.json repeats it.
       - name: Write the patch notes
         env:
-          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          CLAUDE_CODE_OAUTH_TOKEN: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
           GITHUB_TOKEN: ${{ github.token }}
         run: node scripts/write-changelog.js --notes-out "${{ runner.temp }}/release-notes.json"
 
