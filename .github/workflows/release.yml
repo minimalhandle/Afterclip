@@ -58,7 +58,21 @@ jobs:
         with:
           node-version: 24
       # No caches: a release is built from scratch so nothing left over from another run can end up in it.
-      - run: npm ci
+      # Up to three tries: ffmpeg-static downloads ffmpeg from GitHub while installing, and that download
+      # occasionally fails for no reason of ours (an HTTP 618 once). npm ci starts each try from an empty
+      # node_modules itself.
+      - name: npm ci
+        shell: pwsh
+        run: |
+          foreach ($try in 1..3) {
+            npm ci
+            if ($LASTEXITCODE -eq 0) { exit 0 }
+            if ($try -lt 3) {
+              Write-Host "::warning::npm ci failed (try $try of 3). Trying again in 30 seconds."
+              Start-Sleep -Seconds 30
+            }
+          }
+          throw 'npm ci failed 3 times'
 
       - name: Build the signed installer
         shell: pwsh
