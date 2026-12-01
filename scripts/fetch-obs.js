@@ -11,12 +11,22 @@ const vendor = path.join(__dirname, '..', 'vendor');
 const target = path.join(vendor, 'obs');
 const marker = path.join(target, 'afterclip-obs-version.txt');
 
+// GitHub's API allows 60 signed-out requests an hour per address, which shared CI machines run out of.
+// The workflows set GITHUB_TOKEN, which raises that. It's only sent to api.github.com, never to downloads.
+async function githubApi(url) {
+  const headers = { Accept: 'application/vnd.github+json' };
+  if (process.env.GITHUB_TOKEN) headers.Authorization = `Bearer ${process.env.GITHUB_TOKEN}`;
+  const res = await fetch(url, { headers });
+  if (!res.ok) throw new Error(`GitHub API ${res.status} for ${url}: ${(await res.text()).slice(0, 200)}`);
+  return res.json();
+}
+
 async function main() {
   if (fs.existsSync(marker) && fs.readFileSync(marker, 'utf8').trim() === OBS_VERSION) {
     console.log(`OBS ${OBS_VERSION} already in vendor/obs`);
     return;
   }
-  const release = await (await fetch(`https://api.github.com/repos/${REPO}/releases/tags/${OBS_VERSION}`)).json();
+  const release = await githubApi(`https://api.github.com/repos/${REPO}/releases/tags/${OBS_VERSION}`);
   const name = `OBS-Studio-${OBS_VERSION}-Windows-x64.zip`;
   const asset = release.assets?.find((a) => a.name === name);
   if (!asset) throw new Error(`${name} not found in release ${OBS_VERSION}`);

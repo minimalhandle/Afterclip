@@ -23,6 +23,16 @@ const HELPERS = ['obs-ffmpeg-mux.exe', 'obs-amf-test.exe', 'obs-nvenc-test.exe',
 // Loaded at runtime by name.
 const RUNTIME_DLLS = ['libobs-d3d11.dll', 'libobs-winrt.dll'];
 
+// GitHub's API allows 60 signed-out requests an hour per address, which shared CI machines run out of.
+// The workflows set GITHUB_TOKEN, which raises that. It's only sent to api.github.com, never to downloads.
+async function githubApi(url) {
+  const headers = { Accept: 'application/vnd.github+json' };
+  if (process.env.GITHUB_TOKEN) headers.Authorization = `Bearer ${process.env.GITHUB_TOKEN}`;
+  const res = await fetch(url, { headers });
+  if (!res.ok) throw new Error(`GitHub API ${res.status} for ${url}: ${(await res.text()).slice(0, 200)}`);
+  return res.json();
+}
+
 function findVcvars() {
   const vswhere = path.join(process.env['ProgramFiles(x86)'], 'Microsoft Visual Studio', 'Installer', 'vswhere.exe');
   const install = execFileSync(vswhere, ['-latest', '-products', '*', '-requires', 'Microsoft.VisualStudio.Component.VC.Tools.x86.x64', '-property', 'installationPath'], { encoding: 'utf8' }).trim();
@@ -68,7 +78,7 @@ function headerVersion(lib) {
 async function fetchFfmpegHeaders() {
   if (fs.existsSync(path.join(depsDir, 'include', 'libavcodec', 'avcodec.h'))) return;
   const name = `windows-deps-${DEPS_VERSION}-x64.zip`;
-  const releases = await (await fetch(`https://api.github.com/repos/obsproject/obs-deps/releases/tags/${DEPS_VERSION}`)).json();
+  const releases = await githubApi(`https://api.github.com/repos/obsproject/obs-deps/releases/tags/${DEPS_VERSION}`);
   const asset = releases.assets?.find((a) => a.name === name);
   if (!asset?.digest) throw new Error(`${name} not found`);
   console.log(`Downloading ${name} for the FFmpeg headers`);

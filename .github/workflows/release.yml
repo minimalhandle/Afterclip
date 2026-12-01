@@ -66,6 +66,7 @@ jobs:
           UPDATER_KEY: ${{ secrets.AFTERCLIP_UPDATER_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.AFTERCLIP_UPDATER_KEY_PASSWORD }}
           AFTERCLIP_SIGN_COMMAND: ${{ secrets.AFTERCLIP_SIGN_COMMAND }}
+          GITHUB_TOKEN: ${{ github.token }} # so the OBS downloads don't hit the signed-out API limit
         run: |
           if (-not $env:UPDATER_KEY) { throw 'The AFTERCLIP_UPDATER_KEY secret is missing. See the top of release.yml.' }
           $env:AFTERCLIP_SIGNING_KEY_FILE = Join-Path $env:RUNNER_TEMP 'updater.key'

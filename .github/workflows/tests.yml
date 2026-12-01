@@ -67,6 +67,8 @@ jobs:
           cache: npm
       - run: npm ci
       - name: Build the native media tools
+        env:
+          GITHUB_TOKEN: ${{ github.token }} # so the OBS downloads don't hit the signed-out API limit
         run: |
           node scripts/fetch-obs.js
           node scripts/build-engine.js
