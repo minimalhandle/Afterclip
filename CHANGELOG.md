@@ -5,12 +5,29 @@ update itself. Each version starts with `## ` and its number. Lines that start w
 
 ## 1.8.0
 
-- Quick second presses keep both clips if the later save cannot cover all the earlier footage and audio.
-- Settings and library metadata use atomic saves and can recover from a last-known-good copy.
-- The library searches all saved footage and shows a page at a time. The editor can search all videos too.
-- The editor and Edit and share have an optional precise trim that re-encodes at the chosen cut points.
-- Save and reopen a timeline draft or a draft for an individual clip, including its trim, layout and privacy edits.
-- Windows CI runs the native media tests against generated footage.
+- Precise trim: turn it on in the editor or in Edit and share to type exact start and end times. The video is re-encoded at those cut points, so the cut no longer jumps to the nearest keyframe. HDR clips stay in HDR. Your originals are never changed.
+- Drafts: Save draft and Load draft let you come back to an edit later. The editor keeps one timeline with its order, trims and track volumes. Edit and share keeps a draft for each clip, with its trim, crop, pinned regions, privacy edits and second angle.
+- The editor can split a clip with Split at playhead, play a part slower with Segment speed (0.75×, 0.5× or 0.25×), and freeze the end of a part with Hold last frame (up to 10 seconds). Exports that use these are re-encoded.
+- View all now searches and filters your whole library, not just the newest clips, and shows 40 at a time with Previous and Next buttons. Make a reel uses the newest 30 that match.
+- The editor's Your clips list has a Search videos box and pages too, so every video can be found.
+- Search text in screenshots: in View all, choose Screenshots and type words you can see in a screenshot. The text is read on your PC, never uploaded, and reading waits until you finish a game or a full recording.
+- Watch instant replay: a button on the home panel, or a hotkey you set in Settings > Controls, opens the last 10 seconds in a small floating window. Nothing is saved to your clips. Press it again to close the window.
+- Recording pause: turn on Enable recording pause in Settings > Video before you start a recording, and the home panel shows Pause and Resume. The clip buffer keeps filling while the recording is paused.
+- Record webcam separately, in Settings > Video, keeps your webcam off the gameplay and stores it as a second video track in full recordings, at up to 30 FPS. In Edit and share, Export webcam video saves it as its own file.
+- Marker highlights: open a saved recording in Edit and share, choose Marker highlights, tick the markers you want and set how many seconds to keep before and after each one. Export selected saves a clip for each marker, and can run a share recipe on every one.
+- PC capture target, in Settings > Video, pins capture to one monitor, one window or a region of a monitor instead of following your games. Changing it clears the replay buffer.
+- Capture cards: while Record a capture card is on, the home panel has a button to switch between this PC and the card. You can choose Save last 30s or Save whole buffer to save a replay first, because switching clears the buffer.
+- Capture presets, in Settings > Video under Capture card: name and save a card's video and audio settings, then apply them again when you change console or input.
+- Clips and recordings from a capture card now start with the card's model name, such as Elgato 4K X. With game folders on, they still go in the CaptureCard folder.
+- Library backup, in Tools: save your clips, recordings, screenshots, favourites, tags and drafts to a ZIP on another drive or a network share, and restore it later. A restore stops without changing anything if a file with the same name is already there.
+- Automatic media archiving, in Tools: after the number of days you choose, older clips, recordings and screenshots move to a second drive or network share. They stay in View all, marked Archived, or Archive offline when the drive isn't connected. Bring back to this PC returns an item and keeps it there. Transfers only run while no game or full recording is running.
+- Capture performance report, in Tools: Run capture test samples five seconds of capture CPU, memory, skipped frames and disk writes, then times how long a replay takes to save. Run it again after changing settings to compare the two results.
+- Clips held in memory are written straight from the buffer, without saving the whole buffer first and then cutting it. Short clips from a long buffer should save faster.
+- Press twice for a longer clip is safer: Afterclip checks that the longer clip contains all the earlier clip's video and audio before moving the earlier one to the Recycle Bin. If the buffer has already moved past part of it, or capture restarted in between, you keep both clips.
+- Settings, library details such as favourites and tags, drafts and Tools settings are saved in a way that can't leave a half-written file. If a file is damaged anyway, Afterclip goes back to the last good copy.
+- View all notices clips you add, rename or delete in File Explorer without a restart. Folders on a network drive are checked every 30 seconds.
+- Changing Card volume now takes effect straight away.
+- The tray menu's capture card item now appears and updates as soon as you change the capture card in Settings.
 
 ## 1.7.0
 
