@@ -2,14 +2,13 @@
 //! the game a renamed clip came from. Kept beside the settings, so clips stay ordinary files you can move around.
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs;
 use std::path::{Path, PathBuf};
 
 const MAX_NAME_CHARS: usize = 120;
 const MAX_TAG_CHARS: usize = 30;
 const MAX_TAGS: usize = 10;
 
-#[derive(Default, Serialize, Deserialize)]
+#[derive(Clone, Default, Serialize, Deserialize)]
 pub struct LibraryData {
     #[serde(default)]
     pub favourites: BTreeSet<String>,
@@ -27,15 +26,12 @@ pub struct LibraryData {
 
 impl LibraryData {
     pub fn load(file: &Path) -> Self {
-        fs::read_to_string(file).ok().and_then(|text| serde_json::from_str(&text).ok()).unwrap_or_default()
+        crate::json_file::read(file, |bytes| serde_json::from_slice(bytes).ok()).unwrap_or_default()
     }
 
     pub fn save(&self, file: &Path) -> Result<(), String> {
-        if let Some(dir) = file.parent() {
-            fs::create_dir_all(dir).map_err(|e| e.to_string())?;
-        }
-        let text = serde_json::to_string_pretty(self).map_err(|e| e.to_string())?;
-        fs::write(file, text).map_err(|e| e.to_string())
+        crate::json_file::write(file, self, |bytes| serde_json::from_slice::<Self>(bytes).is_ok())
+            .map_err(|e| e.to_string())
     }
 
     pub fn forget(&mut self, name: &str) {

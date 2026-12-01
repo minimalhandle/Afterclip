@@ -8,7 +8,13 @@ let segments = []; // { id, file, name, url, duration, start, end }
 let currentId = null;
 let nextId = 1;
 let playingAll = false;
-let library = [];
+let freezeTimer = null;
+const PAGE_SIZE = 40;
+let libraryPage = { offset: 0 };
+let libraryRequest = 0;
+let searchTimer;
+let sharingDraft = false;
+let exporting = false;
 const info = new Map();
 
 const clock = (seconds, tenths = false) => {
@@ -32,14 +38,19 @@ async function infoFor(file) {
   return info.get(file);
 }
 
-async function addClip(file) {
+async function readSegment(file) {
   const details = await infoFor(file);
-  if (!details) {
+  if (!details || !(details.duration > 0)) return null;
+  const name = file.split(/[\\/]/).pop();
+  return { id: nextId++, file, name, url: details.url, duration: details.duration, start: 0, end: details.duration };
+}
+
+async function addClip(file) {
+  const segment = await readSegment(file);
+  if (!segment) {
     setMessage(`Couldn't read ${file}.`, true);
     return;
   }
-  const name = file.split(/[\\/]/).pop();
-  const segment = { id: nextId++, file, name, url: details.url, duration: details.duration, start: 0, end: details.duration };
   segments.push(segment);
   select(segment.id);
   renderSegments();
@@ -50,6 +61,7 @@ async function addClip(file) {
 let gains = [];
 async function loadTracks(file) {
   const count = await api.invoke('clip-tracks', file).catch(() => 0);
+  if (segments[0]?.file !== file || sharingDraft) return;
   gains = Array(count).fill(1);
   renderMixer();
 }
@@ -82,12 +94,17 @@ function renderMixer() {
 function select(id, seekTo) {
   const segment = segments.find((s) => s.id === id);
   if (!segment) return;
+  clearTimeout(freezeTimer);
+  freezeTimer = null;
   const changed = currentId !== id;
   currentId = id;
+  $('segment-speed').value = segment.speed ?? 1;
+  $('segment-freeze').value = segment.freeze ?? 0;
+  video.playbackRate = segment.speed ?? 1;
   const src = api.videoUrl(segment.file);
   if (video.src !== src) {
     video.src = src;
-    video.addEventListener('loadedmetadata', () => { video.currentTime = seekTo ?? segment.start; }, { once: true });
+    video.onloadedmetadata = () => { video.currentTime = seekTo ?? segment.start; };
   } else if (changed || seekTo !== undefined) {
     video.currentTime = seekTo ?? segment.start;
   }
@@ -97,15 +114,19 @@ function select(id, seekTo) {
 }
 
 function renderTotal() {
-  const total = segments.reduce((sum, s) => sum + (s.end - s.start), 0);
+  const total = segments.reduce((sum, s) => sum + (s.end - s.start) / (s.speed ?? 1) + (s.freeze ?? 0), 0);
   $('total').textContent = clock(total);
   const none = segments.length === 0;
-  $('export').disabled = none;
-  $('export').textContent = segments.length > 1 ? 'Merge and save' : 'Save video';
-  for (const id of ['play', 'set-start', 'set-end']) $(id).disabled = none;
+  $('segment-speed').disabled = $('segment-freeze').disabled = none;
+  $('export').disabled = none || exporting || sharingDraft;
+  $('export').textContent = exporting ? 'Saving' : segments.length > 1 ? 'Merge and save' : 'Save video';
+  $('save-draft').disabled = none || sharingDraft || exporting;
+  $('load-draft').disabled = sharingDraft || exporting;
+  for (const id of ['play', 'set-start', 'set-end', 'split-segment']) $(id).disabled = none;
   $('play-all').disabled = segments.length < 2;
   $('player-empty').hidden = !none;
   $('trim').hidden = none;
+  $('precise-times').hidden = none || !$('precise').checked;
   $('mixer').hidden = none || gains.length < 1;
 }
 
@@ -224,6 +245,9 @@ $('loudest').onclick = async () => {
 function renderTrim() {
   const s = current();
   if (!s) return;
+  $('exact-start').value = Number(s.start.toFixed(3));
+  $('exact-end').value = Number(s.end.toFixed(3));
+  $('exact-start').max = $('exact-end').max = s.duration;
   const pct = (t) => `${(t / s.duration) * 100}%`;
   $('kept').style.left = pct(s.start);
   $('kept').style.width = `${((s.end - s.start) / s.duration) * 100}%`;
@@ -241,9 +265,10 @@ function renderPlayhead() {
 
 function setTrim(which, time) {
   const s = current();
-  if (!s) return;
-  if (which === 'start') s.start = Math.min(Math.max(0, time), s.end - MIN_LENGTH);
-  else s.end = Math.max(Math.min(s.duration, time), s.start + MIN_LENGTH);
+  if (!s || !Number.isFinite(time)) return;
+  const minimum = Math.min(s.duration, $('precise').checked ? 0.001 : MIN_LENGTH);
+  if (which === 'start') s.start = Math.min(Math.max(0, time), Math.max(0, s.end - minimum));
+  else s.end = Math.min(s.duration, Math.max(time, s.start + minimum));
   renderTrim();
   renderSegments();
 }
@@ -280,10 +305,21 @@ function playSegment() {
   video.play().catch((e) => setMessage(`This video can't be previewed here: ${e.message}`, true));
 }
 
-video.ontimeupdate = () => {
-  renderPlayhead();
-  const s = current();
-  if (!s || video.paused || video.currentTime < s.end) return;
+function finishSegment(s) {
+  if (!s || freezeTimer) return;
+  if (s.freeze) {
+    video.pause();
+    if (video.currentTime > s.end) video.currentTime = Math.max(s.start, s.end - 0.001);
+    freezeTimer = setTimeout(() => {
+      freezeTimer = null;
+      if (current() === s) advanceSegment(s);
+    }, s.freeze * 1000);
+    return;
+  }
+  advanceSegment(s);
+}
+
+function advanceSegment(s) {
   if (playingAll) {
     const next = segments[segments.indexOf(s) + 1];
     if (next) {
@@ -294,7 +330,13 @@ video.ontimeupdate = () => {
     playingAll = false;
   }
   video.pause();
+}
+video.ontimeupdate = () => {
+  renderPlayhead();
+  const s = current();
+  if (s && !video.paused && video.currentTime >= s.end) finishSegment(s);
 };
+video.onended = () => finishSegment(current());
 video.onplay = () => { $('play').textContent = 'Pause'; };
 video.onpause = () => { $('play').textContent = 'Play'; };
 video.onerror = () => {
@@ -302,6 +344,8 @@ video.onerror = () => {
 };
 $('play').onclick = () => {
   playingAll = false;
+  clearTimeout(freezeTimer);
+  freezeTimer = null;
   if (video.paused) playSegment(); else video.pause();
 };
 $('play-all').onclick = () => {
@@ -311,6 +355,19 @@ $('play-all').onclick = () => {
 };
 $('set-start').onclick = () => setTrim('start', video.currentTime);
 $('set-end').onclick = () => setTrim('end', video.currentTime);
+$('split-segment').onclick = () => {
+  const s = current();
+  const at = video.currentTime;
+  if (!s || at - s.start < MIN_LENGTH || s.end - at < MIN_LENGTH) {
+    return setMessage('Move the playhead at least half a second from either end.', true);
+  }
+  video.pause();
+  const next = { ...s, id: nextId++, start: at };
+  s.end = at;
+  s.freeze = 0;
+  segments.splice(segments.indexOf(s) + 1, 0, next);
+  select(next.id, at);
+};
 $('trim').onclick = (e) => {
   const s = current();
   if (!s || e.target.classList.contains('trim-handle')) return;
@@ -320,31 +377,116 @@ $('trim').onclick = (e) => {
 bindHandle($('handle-start'), 'start');
 bindHandle($('handle-end'), 'end');
 
+$('precise').onchange = renderTotal;
+for (const side of ['start', 'end']) {
+  $('exact-' + side).onchange = (event) => {
+    setTrim(side, event.target.valueAsNumber);
+    if (current()) video.currentTime = current()[side];
+  };
+}
+
+function editContents(forExport) {
+  const precise = $('precise').checked;
+  return {
+    segments: segments.map((s) => ({ file: s.file, start: s.start,
+      end: forExport && !precise && s.duration - s.end < 0.05 ? -1 : s.end,
+      speed: s.speed ?? 1, freeze: s.freeze ?? 0 })),
+    gains: [...gains], precise,
+  };
+}
+
+$('segment-speed').onchange = () => {
+  const segment = current();
+  if (!segment) return;
+  segment.speed = video.playbackRate = Number($('segment-speed').value);
+  renderTotal();
+};
+$('segment-freeze').onchange = () => {
+  const segment = current();
+  if (!segment) return;
+  segment.freeze = Math.max(0, Math.min(10, $('segment-freeze').valueAsNumber || 0));
+  $('segment-freeze').value = segment.freeze;
+  renderTotal();
+};
+
+$('save-draft').onclick = async () => {
+  sharingDraft = true;
+  renderTotal();
+  try {
+    await api.invoke('save-timeline-draft', editContents(false));
+    setMessage('Timeline draft saved.');
+  } catch (error) { setMessage(error.message, true); }
+  finally { sharingDraft = false; renderTotal(); }
+};
+
+$('load-draft').onclick = async () => {
+  sharingDraft = true;
+  renderTotal();
+  try {
+    const draft = await api.invoke('load-timeline-draft');
+    if (!draft) return setMessage('There is no saved timeline draft yet.');
+    const restored = [];
+    for (const item of draft.segments) {
+      const segment = await readSegment(item.file).catch(() => null);
+      if (!segment) continue;
+      segment.start = Math.max(0, item.start);
+      segment.end = item.end < 0 ? segment.duration : Math.min(item.end, segment.duration);
+      segment.speed = item.speed ?? 1;
+      segment.freeze = item.freeze ?? 0;
+      if (segment.start < segment.end) restored.push(segment);
+    }
+    if (!restored.length) return setMessage('The clips in this draft are unavailable.', true);
+    const count = await api.invoke('clip-tracks', restored[0].file).catch(() => 0);
+    gains = Array.from({ length: count }, (_, i) => draft.gains[i] ?? 1);
+    segments = restored;
+    $('precise').checked = draft.precise;
+    video.pause();
+    playingAll = false;
+    select(segments[0].id);
+    renderMixer();
+    const missing = draft.segments.length - restored.length;
+    setMessage(missing ? `Timeline draft loaded. ${missing} unavailable ${missing === 1 ? 'clip was' : 'clips were'} skipped.` : 'Timeline draft loaded.', missing > 0);
+  } catch (error) { setMessage(error.message, true); }
+  finally { sharingDraft = false; renderTotal(); }
+};
+
 $('export').onclick = async () => {
-  const button = $('export');
-  const label = button.textContent;
-  button.disabled = true;
-  button.textContent = 'Saving';
+  exporting = true;
+  renderTotal();
   setMessage('Saving your video.');
   try {
     // An end at the very end of a clip keeps everything, including its final partial frame.
-    const list = segments.map((s) => ({ file: s.file, start: s.start, end: s.duration - s.end < 0.05 ? -1 : s.end }));
-    const file = await api.invoke('export-edit', { segments: list, gains });
+    const file = await api.invoke('export-edit', editContents(true));
     setMessage(`Saved ${file.split(/[\\/]/).pop()} to your clips.`);
     loadLibrary();
   } catch (e) {
     setMessage(String(e.message ?? e), true);
   } finally {
-    button.disabled = false;
-    button.textContent = label;
+    exporting = false;
+    renderTotal();
   }
 };
 
-async function loadLibrary() {
-  const state = await api.invoke('state');
-  library = state.media;
+async function loadLibrary(offset = libraryPage.offset) {
+  clearTimeout(searchTimer);
+  const request = ++libraryRequest;
+  let page;
+  try {
+    page = await api.invoke('media-page', { kind: 'video', search: $('editor-search').value, offset, limit: PAGE_SIZE });
+  } catch (error) {
+    if (request === libraryRequest) setMessage(error.message, true);
+    return;
+  }
+  if (request !== libraryRequest) return;
+  const offsetChanged = page.offset !== libraryPage.offset;
+  libraryPage = page;
+  $('editor-pages').hidden = page.total <= PAGE_SIZE;
+  $('editor-prev').disabled = page.offset === 0;
+  $('editor-next').disabled = page.offset + page.items.length >= page.total;
+  $('editor-range').textContent = `${page.offset + 1}–${page.offset + page.items.length} of ${page.total}`;
   const list = $('library');
-  list.replaceChildren(...library.map((m) => {
+  observer.disconnect();
+  list.replaceChildren(...page.items.map((m) => {
     const li = document.createElement('li');
     const b = document.createElement('button');
     b.className = 'lib-item';
@@ -370,7 +512,16 @@ async function loadLibrary() {
     observer.observe(b);
     return li;
   }));
+  if (offsetChanged) list.scrollTop = 0;
 }
+
+$('editor-prev').onclick = () => loadLibrary(libraryPage.offset - PAGE_SIZE);
+$('editor-next').onclick = () => loadLibrary(libraryPage.offset + PAGE_SIZE);
+$('editor-search').oninput = () => {
+  ++libraryRequest;
+  clearTimeout(searchTimer);
+  searchTimer = setTimeout(() => loadLibrary(0), 140);
+};
 
 const observer = new IntersectionObserver((entries) => {
   for (const entry of entries) {

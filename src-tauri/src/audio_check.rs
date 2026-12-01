@@ -246,7 +246,10 @@ pub fn apply_audio_roles(
     core: tauri::State<Shared>,
     payload: [Option<i32>; 3],
 ) -> Result<(), String> {
-    let mut settings = core.settings.lock().unwrap().clone();
+    apply_settings(&core, |current| settings_with_audio_roles(current.clone(), payload)).map(|_| ())
+}
+
+fn settings_with_audio_roles(mut settings: Settings, payload: [Option<i32>; 3]) -> Result<Settings, String> {
     let mut seen = std::collections::HashSet::new();
     let added = payload
         .iter()
@@ -299,7 +302,7 @@ pub fn apply_audio_roles(
         );
         source.own_track = true;
     }
-    apply_settings(&core, settings).map(|_| ())
+    Ok(settings)
 }
 
 fn samples(path: &Path) -> Result<Vec<f64>, String> {

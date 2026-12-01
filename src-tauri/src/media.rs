@@ -11,6 +11,8 @@ pub(crate) struct Media {
     pub(crate) mtime: f64,
     pub(crate) kind: &'static str,
     pub(crate) favourite: bool,
+    pub(crate) archived: bool,
+    pub(crate) available: bool,
     /// Only set for a renamed clip, whose file name no longer says.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) game: Option<String>,
@@ -18,8 +20,161 @@ pub(crate) struct Media {
     pub(crate) tags: Vec<String>,
 }
 
-// More than this is too much to send to the panel in one go.
-pub(crate) const MAX_LISTED_MEDIA: usize = 2000;
+pub(crate) const RECENT_MEDIA: usize = 30;
+
+#[derive(Default, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct MediaQuery {
+    kind: String,
+    search: String,
+    game: String,
+    tag: String,
+    favourites: bool,
+    session: Option<[f64; 2]>,
+    sort: String,
+    offset: usize,
+    limit: usize,
+    newest_reel: bool,
+    facets: bool,
+    selected: Vec<String>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MediaPage {
+    items: Vec<Media>,
+    total: usize,
+    kind_total: usize,
+    offset: usize,
+    games: Vec<String>,
+    tags: Vec<String>,
+    missing_selection: Vec<String>,
+}
+
+impl Media {
+    pub(crate) fn game_name(&self) -> &str {
+        if let Some(game) = &self.game { return game; }
+        let stem = self.name.rsplit_once('.').map_or(self.name.as_str(), |(stem, _)| stem);
+        for (index, _) in stem.match_indices('_') {
+            let tail = &stem.as_bytes()[index + 1..];
+            let format = b"0000-00-00_00-00";
+            if tail.len() >= format.len() && tail.iter().zip(format).all(|(actual, expected)| {
+                if *expected == b'0' { actual.is_ascii_digit() } else { actual == expected }
+            }) {
+                return match &stem[..index] {
+                    "Clip" | "Recording" | "Screenshot" => "Desktop",
+                    "Merged" => "Merged clip",
+                    "Edit" => "Edit clip",
+                    game => game,
+                };
+            }
+        }
+        stem
+    }
+}
+
+fn query_media(mut media: Vec<Media>, query: MediaQuery) -> MediaPage {
+    query_media_with_text(&mut media, query, &Default::default())
+}
+
+fn query_media_with_text(media: &mut Vec<Media>, query: MediaQuery, text: &std::collections::HashSet<String>) -> MediaPage {
+    let missing_selection = if query.selected.is_empty() { Vec::new() } else {
+        let files: std::collections::HashSet<_> = media.iter().map(|item| item.file.as_str()).collect();
+        query.selected.into_iter().filter(|file| !files.contains(file.as_str())).collect()
+    };
+    media.retain(|item| match query.kind.as_str() {
+        "video" => item.kind != "screenshot",
+        "" => true,
+        kind => item.kind == kind,
+    });
+    let kind_total = media.len();
+    let (games, tags) = if query.facets {
+        use std::collections::BTreeSet;
+        let games: BTreeSet<_> = media.iter().map(|item| item.game_name().to_owned()).collect();
+        let tags: BTreeSet<_> = media.iter().flat_map(|item| item.tags.iter().cloned()).collect();
+        (games.into_iter().collect(), tags.into_iter().collect())
+    } else { (Vec::new(), Vec::new()) };
+    let search = query.search.trim().to_lowercase();
+    media.retain(|item| {
+        let game = item.game_name();
+        (!query.favourites || item.favourite)
+            && (query.game.is_empty() || game == query.game)
+            && (query.tag.is_empty() || item.tags.contains(&query.tag))
+            && query.session.is_none_or(|[start, end]| (start..=end).contains(&item.mtime))
+            && (search.is_empty() || text.contains(&item.file) || format!("{} {} {}", item.name, game,
+                item.tags.iter().map(|tag| format!("#{tag}")).collect::<Vec<_>>().join(" "))
+                .to_lowercase().contains(&search))
+    });
+    media.sort_by(|a, b| {
+        let order = if query.newest_reel { b.mtime.total_cmp(&a.mtime) } else {
+            match query.sort.as_str() {
+                "oldest" => a.mtime.total_cmp(&b.mtime),
+                "largest" => b.size.cmp(&a.size),
+                "name" => a.name.to_lowercase().cmp(&b.name.to_lowercase()),
+                _ => b.mtime.total_cmp(&a.mtime),
+            }
+        };
+        order.then_with(|| a.file.cmp(&b.file))
+    });
+    let total = media.len();
+    let limit = if query.limit == 0 { 40 } else { query.limit.min(100) };
+    let offset = query.offset.min(total.saturating_sub(1) / limit * limit);
+    let mut items: Vec<_> = std::mem::take(media).into_iter().skip(offset).take(limit).collect();
+    if query.newest_reel { items.reverse(); }
+    MediaPage { items, total, kind_total, offset, games, tags, missing_selection }
+}
+
+#[tauri::command(async)]
+pub fn media_page(core: tauri::State<Shared>, payload: MediaQuery) -> MediaPage {
+    let mut media = list_media(&core);
+    let search = payload.search.trim().to_lowercase();
+    if payload.kind != "screenshot" || search.is_empty() { return query_media(media, payload); }
+    let text = screenshot_ocr::matches(&media, &search);
+    query_media_with_text(&mut media, payload, &text)
+}
+
+#[cfg(test)]
+mod query_tests {
+    use super::*;
+
+    fn clip(index: usize) -> Media {
+        let game = if index == 0 { "Older_Game" } else { "Clip" };
+        let name = format!("{game}_2026-11-30_00-00-00_{index}.mp4");
+        Media {
+            file: name.clone(), name, size: index as u64, mtime: index as f64, kind: "clip", archived: false, available: true,
+            favourite: index == 0, game: None,
+            tags: if index == 0 { vec!["First".into()] } else { Vec::new() },
+        }
+    }
+
+    #[test]
+    fn searches_and_filters_before_paging_the_entire_library() {
+        let original = (0..2060).map(clip).collect();
+        let page = query_media(original, MediaQuery {
+            kind: "clip".into(), search: "#first".into(), game: "Older_Game".into(),
+            favourites: true, session: Some([0.0, 1.0]), facets: true, limit: 40,
+            ..Default::default()
+        });
+        assert_eq!(page.total, 1);
+        assert_eq!(page.kind_total, 2060);
+        assert_eq!(page.items[0].name, clip(0).name);
+        assert_eq!(page.games, ["Desktop", "Older_Game"]);
+        assert_eq!(page.tags, ["First"]);
+    }
+
+    #[test]
+    fn pages_and_reel_order_are_stable() {
+        let page = query_media((0..81).map(clip).collect(), MediaQuery {
+            offset: 120, limit: 40, sort: "oldest".into(), ..Default::default()
+        });
+        assert_eq!(page.offset, 80);
+        assert_eq!(page.items[0].mtime, 80.0);
+        let reel = query_media((0..81).map(clip).collect(), MediaQuery {
+            limit: 3, newest_reel: true, ..Default::default()
+        });
+        assert_eq!(reel.items.iter().map(|item| item.mtime).collect::<Vec<_>>(), [78.0, 79.0, 80.0]);
+    }
+}
 
 pub(crate) fn modified_ms(meta: &fs::Metadata) -> f64 {
     meta.modified().ok()
@@ -47,31 +202,23 @@ pub(crate) fn files_in(dir: &Path) -> Vec<fs::DirEntry> {
 }
 
 pub(crate) fn list_media(core: &Core) -> Vec<Media> {
+    list_media_with(core, true)
+}
+
+pub(crate) fn list_media_with(core: &Core, include_archive: bool) -> Vec<Media> {
     let active = core.engine.active_recording();
-    let library = core.library.lock().unwrap();
-    let mut media = Vec::new();
-    const VIDEOS: &[&str] = &["mp4", "mkv", "mov"];
-    for (dir, kind, extensions) in [(core.engine.clips_dir(), "clip", VIDEOS), (core.engine.recordings_dir(), "recording", VIDEOS), (core.engine.screenshots_dir(), "screenshot", &["png"])] {
-        for entry in files_in(&dir) {
-            let path = entry.path();
-            let wanted = path.extension().and_then(|e| e.to_str())
-                .is_some_and(|e| extensions.contains(&e.to_lowercase().as_str()));
-            if !wanted || active.as_deref() == Some(path.as_path()) {
-                continue;
-            }
-            let Ok(meta) = entry.metadata() else { continue };
-            let name = entry.file_name().to_string_lossy().into_owned();
-            media.push(Media {
-                file: path.to_string_lossy().into_owned(),
-                favourite: library.favourites.contains(&name),
-                game: library.games.get(&name).cloned(),
-                tags: library.tags.get(&name).cloned().unwrap_or_default(),
-                name,
-                size: meta.len(),
-                mtime: modified_ms(&meta),
-                kind,
-            });
-        }
+    let library = core.library.lock().unwrap().clone();
+    let make = |entry: &catalogue::FileEntry, archived, available| Media {
+        file: entry.path.to_string_lossy().into_owned(), favourite: library.favourites.contains(&entry.name),
+        game: library.games.get(&entry.name).cloned(), tags: library.tags.get(&entry.name).cloned().unwrap_or_default(),
+        name: entry.name.clone(), size: entry.size, mtime: entry.modified, kind: entry.kind, archived, available,
+    };
+    let mut catalogue = core.catalogue.lock().unwrap();
+    let mut media: Vec<_> = catalogue.entries(&core.engine).filter(|entry| active.as_deref() != Some(&entry.path))
+        .map(|entry| make(entry, false, true)).collect();
+    drop(catalogue);
+    if include_archive {
+        media.extend(core.archive.entries().into_iter().map(|(entry, available)| make(&entry, true, available)));
     }
     media.sort_by(|a, b| b.mtime.total_cmp(&a.mtime));
     media
@@ -79,7 +226,7 @@ pub(crate) fn list_media(core: &Core) -> Vec<Media> {
 
 /// The newest saved clip. Recordings aren't clips, so they don't count.
 pub(crate) fn last_clip(core: &Shared) -> Result<String, String> {
-    list_media(core).into_iter().find(|m| m.kind == "clip").map(|m| m.file).ok_or_else(|| "No clips yet".to_string())
+    list_media_with(core, false).into_iter().find(|m| m.kind == "clip").map(|m| m.file).ok_or_else(|| "No clips yet".to_string())
 }
 
 /// Applies the chosen age and size limits. Runs after saves, and regularly for recordings and for clips getting older.
@@ -97,11 +244,12 @@ pub(crate) fn enforce_storage_rules(core: &Shared) {
         return;
     }
     let _one_at_a_time = core.storage_lock.lock().unwrap();
-    let clips: Vec<StoredClip> = list_media(core).into_iter().map(|m| StoredClip {
+    let archive_cutoff = core.studio.archive_config().map(|(_, days)| now_ms() - days as f64 * 86_400_000.0);
+    let clips: Vec<StoredClip> = list_media_with(core, false).into_iter().map(|m| StoredClip {
         path: PathBuf::from(&m.file),
         size: m.size,
         modified: m.mtime,
-        favourite: kept_by_rules(&m, keep_tagged),
+        favourite: kept_by_rules(&m, keep_tagged) || core.studio.keep_local(Path::new(&m.file)) || archive_cutoff.is_some_and(|cutoff| m.mtime <= cutoff),
     }).collect();
     let mut chosen = if days > 0 { older_than(&clips, days, now_ms()) } else { Vec::new() };
     if limit_gb > 0.0 {
@@ -211,6 +359,7 @@ pub(crate) fn recycle(path: &Path) -> Result<(), String> {
 }
 
 pub(crate) fn remove_media(core: &Core, path: &Path) -> Result<(), String> {
+    if core.archive.contains(path) { return Err("Bring this item back to this PC before deleting it.".into()); }
     // A thumbnail or preview being made has the file open, which would stop it moving.
     let deleted = {
         let _no_thumbnail = core.thumbnails.exclusive();
@@ -223,6 +372,7 @@ pub(crate) fn remove_media(core: &Core, path: &Path) -> Result<(), String> {
         recycle(path).map_err(|e| format!("Couldn't delete this file. It may be open in another app. ({e})"))?;
     }
     let bookmarks = studio::bookmark_file(path);
+    core.catalogue.lock().unwrap().invalidate();
     if bookmarks.is_file() { let _ = recycle(&bookmarks); }
     // A game folder goes once it's empty. Removing a folder with anything in it fails, which is what's wanted.
     if let Some(folder) = path.parent().filter(|f| in_media_folders(core, f.parent())) {
@@ -336,6 +486,9 @@ pub(crate) fn own_media(core: &Core, file: &str) -> Result<PathBuf, String> {
     let parent = path.parent();
     let game_folder = parent.filter(|p| !p.file_name().unwrap_or_default().to_string_lossy().starts_with('.'));
     let own_folder = in_media_folders(core, parent) || in_media_folders(core, game_folder.and_then(Path::parent));
+    if !traversal && !own_folder && core.archive.contains(&path) {
+        return path.is_file().then_some(path).ok_or_else(|| "This archived file is offline. Connect its drive or network share.".into());
+    }
     if traversal || !own_folder {
         return Err("Not a Afterclip file".into());
     }

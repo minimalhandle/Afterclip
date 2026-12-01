@@ -63,6 +63,10 @@ pub struct EngineStatus {
     #[serde(rename = "bufferingSince", skip_serializing_if = "Option::is_none")]
     pub buffering_since: Option<u128>,
     pub recording: bool,
+    #[serde(rename = "recordingPaused")]
+    pub recording_paused: bool,
+    #[serde(rename = "canPauseRecording")]
+    pub can_pause_recording: bool,
     /// Stopped on purpose, because the buffer only runs during games and none is open.
     #[serde(rename = "waitingForGame")]
     pub waiting_for_game: bool,
@@ -85,6 +89,8 @@ pub struct ClipResult {
     pub file: String,
     pub requested_seconds: i64,
     pub actual_seconds: f64,
+    #[serde(skip)]
+    pub generation: Option<u64>,
 }
 
 /// What a capture card is sending.
@@ -146,7 +152,7 @@ impl Engine {
             home,
             root,
             settings: Mutex::new(settings),
-            status: Mutex::new(EngineStatus { state: "stopped", message: None, buffering: false, buffering_since: None, recording: false, waiting_for_game: false, waiting_for_signal: false, buffer_on_disk: false, hdr: false, missing_audio: Vec::new() }),
+            status: Mutex::new(EngineStatus { state: "stopped", message: None, buffering: false, buffering_since: None, recording: false, recording_paused: false, can_pause_recording: false, waiting_for_game: false, waiting_for_signal: false, buffer_on_disk: false, hdr: false, missing_audio: Vec::new() }),
             running: Mutex::new(None),
             pending: Mutex::new(HashMap::new()),
             saved: Mutex::new(None),
@@ -273,7 +279,11 @@ impl Engine {
                 });
             }
             Some("record") => {
-                self.update(|s| s.recording = active);
+                self.update(|s| {
+                    s.recording = active;
+                    s.recording_paused = false;
+                    s.can_pause_recording = active && m["canPause"].as_bool().unwrap_or(false);
+                });
                 if !active {
                     if let Some(file) = self.recording_file.lock().unwrap().take() {
                         if file.exists() {
@@ -359,6 +369,8 @@ impl Engine {
                 s.message = Some("Capture engine exited unexpectedly".into());
                 s.buffering = false;
                 s.recording = false;
+                s.recording_paused = false;
+                s.can_pause_recording = false;
             });
         }
     }
@@ -410,6 +422,8 @@ impl Engine {
             status.message = Some("Starting capture".into());
             status.buffering = false;
             status.recording = false;
+            status.recording_paused = false;
+            status.can_pause_recording = false;
             status.waiting_for_game = false;
             status.waiting_for_signal = false;
             status.buffer_on_disk = false;
@@ -495,9 +509,14 @@ impl Engine {
             "gameAudioVolume": s.game_audio_volume,
             "cleanMic": s.clean_mic,
             "testPattern": s.test_pattern,
+            "manualTarget": s.manual_target.as_ref().map(|target| json!({
+                "kind": target.kind, "id": target.id,
+                "region": target.region.map(|[x, y, w, h]| json!({ "x": x, "y": y, "width": w, "height": h })),
+            })),
             "noMonitorFallback": card.is_none() && s.game_profiles.iter().any(|profile| profile.capture_privacy),
             "card": card.map(|(device, audio)| json!({ "device": device, "audio": audio, "volume": s.card_audio_volume, "ownTrack": s.card_audio_own_track, "hdr": s.card_hdr, "soundDevice": card_sound_device(audio, inputs.as_deref()) })),
             "camera": s.camera_box().map(|(x, y, width, height)| json!({ "device": s.camera_device, "x": x, "y": y, "width": width, "height": height, "on": s.camera_enabled })),
+            "isolatedWebcam": s.isolated_webcam,
         }))?;
         *self.encoder_in_use.lock().unwrap() = started["encoder"].as_str().map(str::to_string);
         self.software_gpu.store(started["softwareGpu"].as_bool().unwrap_or(false), Ordering::SeqCst);
@@ -690,6 +709,8 @@ impl Engine {
             s.message = None;
             s.buffering = false;
             s.recording = false;
+            s.recording_paused = false;
+            s.can_pause_recording = false;
             s.buffer_on_disk = false;
             s.waiting_for_signal = false;
         });
@@ -721,6 +742,7 @@ impl Engine {
     /// Saves a clip of the last `seconds`. 0 keeps the whole buffer. Saves run one at a time.
     pub fn clip(&self, seconds: i64) -> Result<ClipResult, String> {
         let _one_at_a_time = self.clip_lock.lock().unwrap();
+        let generation = self.generation();
         if self.status().waiting_for_signal {
             return Err("The capture card has no signal, so the buffer is paused until a picture arrives".into());
         }
@@ -730,14 +752,24 @@ impl Engine {
         let label = if seconds > 0 { format!("{seconds}s") } else { "full".to_string() };
         let folder = self.game_folder(self.clips_dir());
         fs::create_dir_all(&folder).map_err(|e| format!("Could not create {}: {e}", folder.display()))?;
-        let file = unique_path(&folder.join(format!("{}_{}_{label}.mp4", self.name_prefix("Clip"), timestamp())));
+        let file = unique_path(&folder.join(format!("{}_{}_{label}.mp4", self.video_prefix("Clip"), timestamp())));
 
         // RAM saves at once, so it's used whenever it holds enough. Anything longer comes from the disk.
         let (ram_since, ram_seconds) = *self.ram.lock().unwrap();
         let ram_holds = ram_since.elapsed().as_secs_f64().min(ram_seconds as f64);
         let from_disk = self.buffer_on_disk() && (seconds <= 0 || seconds as f64 > ram_holds - 1.0);
         let saved_from_disk = from_disk && self.clip_from_disk(seconds, &file)?.is_some();
-        if !saved_from_disk {
+        let saved_directly = if !saved_from_disk {
+            let temporary = self.scratch_file("direct-replay.mp4")?;
+            let written = self.save_range(&temporary, seconds).is_ok();
+            if written {
+                let moved = crate::win32::move_without_replace(&temporary, &file);
+                if moved.is_err() { let _ = fs::remove_file(&temporary); }
+                moved.map_err(|error| format!("Could not publish the replay: {error}"))?;
+            }
+            written
+        } else { false };
+        if !saved_from_disk && !saved_directly {
             let replay = PathBuf::from(self.save_replay()?);
             let available = self.duration(&replay)?;
             let small = fs::metadata(&replay).is_ok_and(|m| m.len() <= NAME_TRACKS_UP_TO_BYTES);
@@ -759,7 +791,13 @@ impl Engine {
             actual_seconds: self.duration(&file)?,
             file: file.to_string_lossy().into_owned(),
             requested_seconds: seconds,
+            generation: (self.generation() == generation).then_some(generation),
         })
+    }
+
+    pub fn covers(&self, earlier: &Path, later: &Path) -> bool {
+        self.media(&["covers".as_ref(), earlier.as_os_str(), later.as_os_str()], true)
+            .is_ok_and(|output| output.trim() == "covered")
     }
 
     /// Mutes or unmutes the marked sources straight away, without restarting capture.
@@ -783,6 +821,11 @@ impl Engine {
     pub fn track_count(&self, file: &Path) -> Result<i64, String> {
         let out = self.media(&["tracks".as_ref(), file.as_os_str()], false)?;
         out.trim().parse().map_err(|_| "Could not read the audio tracks".to_string())
+    }
+
+    pub fn video_track_count(&self, file: &Path) -> Result<u32, String> {
+        let out = self.media(&["video-tracks".as_ref(), file.as_os_str()], true)?;
+        out.trim().parse().map_err(|_| "Could not read the video tracks".into())
     }
 
     /// Runs a job that writes `output`, which is removed again if the job fails. The audio choices go on the end.
@@ -962,6 +1005,14 @@ impl Engine {
         self.safe_game().unwrap_or_else(|| fallback.to_string())
     }
 
+    fn video_prefix(&self, fallback: &str) -> String {
+        if let Some((device, _)) = self.settings.lock().unwrap().card() {
+            let model = directshow_device_name(device).replace("#3A", ":").replace("#22", "#");
+            return crate::library::clean_file_stem(&model).unwrap_or_else(|_| crate::capture::CARD_NAME.into());
+        }
+        self.name_prefix(fallback)
+    }
+
     /// The audio devices and running apps that can be recorded right now.
     pub fn audio_choices(&self) -> Result<Value, String> {
         self.choices("audioChoices")
@@ -976,6 +1027,10 @@ impl Engine {
 
     pub fn camera_choices(&self) -> Result<Value, String> {
         self.choices("cameraChoices").map(|m| m["cameras"].clone())
+    }
+
+    pub fn capture_targets(&self) -> Result<Value, String> {
+        self.choices("captureTargets")
     }
 
     /// The capture cards that can be recorded, and the audio devices their sound can come from.
@@ -1160,6 +1215,15 @@ impl Engine {
         Ok(file)
     }
 
+    pub fn chapters(&self, file: &Path) -> Result<Vec<crate::studio::Bookmark>, String> {
+        let out = self.media(&["chapters".as_ref(), file.as_os_str()], true)?;
+        Ok(out.lines().filter_map(|line| {
+            let (time, title) = line.split_once('\t')?;
+            let time: f64 = time.parse().ok()?;
+            time.is_finite().then(|| crate::studio::Bookmark { time, title: title.trim().into() })
+        }).collect())
+    }
+
     /// What must match for clips to merge losslessly, and the clip's length in seconds.
     pub fn probe(&self, file: &Path) -> Result<(String, f64), String> {
         let out = self.media(&["probe".as_ref(), file.as_os_str()], true)?;
@@ -1191,9 +1255,18 @@ impl Engine {
         result
     }
 
+    fn save_range(&self, output: &Path, seconds: i64) -> Result<(), String> {
+        self.rpc("saveRange", json!({ "path": output, "seconds": seconds.max(0) }))
+            .map(|_| ())
+            .inspect_err(|_| { let _ = fs::remove_file(output); })
+    }
+
     pub fn checkpoint_replay(&self, output: &Path, seconds: u64) -> Result<(), String> {
         let _saving = self.clip_lock.try_lock().map_err(|_| "A clip is being saved.")?;
         if !self.status().buffering { return Err("Replay buffer is not running.".into()); }
+        if self.save_range(output, seconds.min(i64::MAX as u64) as i64).is_ok() {
+            return Ok(());
+        }
         let replay = PathBuf::from(self.save_replay()?);
         let result = self.media(&["trim".as_ref(), replay.as_os_str(), output.as_os_str(), seconds.to_string().as_ref()], true);
         let _ = fs::remove_file(replay);
@@ -1203,6 +1276,10 @@ impl Engine {
     pub fn duration(&self, file: &Path) -> Result<f64, String> {
         let out = self.media(&["duration".as_ref(), file.as_os_str()], false)?;
         out.trim().parse().map_err(|_| format!("Could not read duration of {}", file.display()))
+    }
+
+    pub fn video_is_hdr(&self, file: &Path) -> Result<bool, String> {
+        Ok(self.media(&["video-range".as_ref(), file.as_os_str()], true)?.trim() == "hdr")
     }
 
     /// Runs one afterclip-media.exe job. Background work drops in priority, so it can't compete with a game.
@@ -1253,16 +1330,20 @@ impl Engine {
             self.rpc("recordStop", json!({}))?;
             return Ok(false);
         }
-        let prefix = self.name_prefix("Recording");
+        let prefix = self.video_prefix("Recording");
         let folder = self.game_folder(self.recordings_dir());
         fs::create_dir_all(&folder).map_err(|e| format!("Could not create {}: {e}", folder.display()))?;
         let file = unique_path(&folder.join(format!("{prefix}_{}.mp4", timestamp())));
         *self.recording_file.lock().unwrap() = Some(file.clone());
         self.marker_count.store(0, Ordering::SeqCst);
-        let split = self.settings.lock().unwrap().record_split_seconds;
+        let (split, pauseable) = {
+            let settings = self.settings.lock().unwrap();
+            (settings.record_split_seconds, settings.pauseable_recording)
+        };
         let started = self.rpc("recordStart", json!({
             "path": file,
             "splitSeconds": split,
+            "pauseable": pauseable,
             "directory": folder,
             "format": format!("{prefix}_%CCYY-%MM-%DD_%hh-%mm-%ss"),
         }));
@@ -1271,6 +1352,17 @@ impl Engine {
             return Err(e);
         }
         Ok(true)
+    }
+
+    pub fn pause_recording(&self) -> Result<(), String> {
+        let status = self.status();
+        if !status.recording || !status.can_pause_recording {
+            return Err("Enable recording pause in Video settings before starting a recording.".into());
+        }
+        let paused = !status.recording_paused;
+        self.rpc("recordPause", json!({ "paused": paused }))?;
+        self.update(|s| { if s.recording { s.recording_paused = paused; } });
+        Ok(())
     }
 
     /// Drops a chapter into the running recording, named after its number unless it has a label. Returns its number.
@@ -1375,11 +1467,16 @@ impl ShareAudio {
     }
 }
 
+/// DirectShow device IDs contain the escaped name followed by a colon and the device path.
+pub(crate) fn directshow_device_name(id: &str) -> &str {
+    id.split_once(':').map_or(id, |(name, _)| name)
+}
+
 /// The Windows recording device that is the capture card's DirectShow audio device, by name, or "" for none.
 /// DirectShow puts an instance number before the device's own name, as "Elgato 4K X (2- Elgato 4K X)", where
 /// Windows lists "Elgato 4K X (Elgato 4K X)". Its id is the DirectShow name, a colon and a path.
 fn card_sound_device(dshow_id: &str, inputs: Option<&[(String, String)]>) -> String {
-    let name = dshow_id.split_once(':').map_or(dshow_id, |(name, _)| name);
+    let name = directshow_device_name(dshow_id);
     let windows_name = match name.split_once(" (") {
         Some((before, rest)) => {
             let digits = rest.chars().take_while(char::is_ascii_digit).count();
@@ -1438,6 +1535,31 @@ fn move_file(from: &Path, to: &Path) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn videos_use_the_active_cards_model_as_their_prefix() {
+        let root = PathBuf::from("output");
+        let mut settings = Settings::defaults(&root, 1920, 1080);
+        settings.capture_card = true;
+        settings.capture_card_device = r"Elgato 4K X:\\?\usb#22vid_0fd9".into();
+        let engine = Engine::new(root.clone(), root, settings.clone(), Box::new(|_| {}));
+        assert_eq!(engine.video_prefix("Clip"), "Elgato 4K X");
+        assert_eq!(engine.video_prefix("Recording"), "Elgato 4K X");
+
+        settings.capture_card_device = "Card #222#3A 100%:path".into();
+        engine.use_settings(settings.clone());
+        assert_eq!(engine.video_prefix("Recording"), "Card #2 100");
+
+        settings.capture_card_device = " :path".into();
+        engine.use_settings(settings.clone());
+        assert_eq!(engine.video_prefix("Clip"), crate::capture::CARD_NAME);
+
+        settings.record_this_pc = true;
+        engine.use_settings(settings);
+        assert_eq!(engine.video_prefix("Recording"), "Recording");
+        engine.set_game(Some("Example Game".into()));
+        assert_eq!(engine.video_prefix("Clip"), "Example Game");
+    }
 
     #[test]
     fn the_cards_sound_is_found_among_windows_recording_devices() {

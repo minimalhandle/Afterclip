@@ -10,6 +10,12 @@
 <div class="editor">
   <aside class="library">
     <h2>Your clips</h2>
+    <input id="editor-search" type="search" placeholder="Search videos" aria-label="Search videos">
+    <nav id="editor-pages" class="row page-controls" aria-label="Editor library pages" hidden>
+      <button id="editor-prev" class="small">Previous</button>
+      <span id="editor-range" class="note" aria-live="polite"></span>
+      <button id="editor-next" class="small">Next</button>
+    </nav>
     <ul id="library" class="library-list"></ul>
   </aside>
   <main class="stage">
@@ -32,14 +38,27 @@
       <span class="spacer"></span>
       <button id="set-start" class="small" disabled title="Set start to the current position">Set start</button>
       <button id="set-end" class="small" disabled title="Set end to the current position">Set end</button>
+      <button id="split-segment" class="small" disabled>Split at playhead</button>
     </div>
   </main>
   <section class="timeline">
     <div class="timeline-head">
       <strong>Timeline</strong>
       <span id="total" class="total">0:00</span>
-      <p id="message" class="note">Trims start on the nearest keyframe, so nothing is re-encoded and quality stays the same. Originals are never changed.</p>
+      <p id="message" class="note" aria-live="polite"></p>
+      <button id="load-draft" class="small">Load draft</button>
+      <button id="save-draft" class="small" disabled>Save draft</button>
       <button id="export" class="small primary" disabled>Save video</button>
+    </div>
+    <div class="row wrap trim-options">
+      <label>Segment speed <select id="segment-speed"><option value="1">Normal</option><option value="0.75">0.75×</option><option value="0.5">0.5×</option><option value="0.25">0.25×</option></select></label>
+      <label>Hold last frame (s) <input id="segment-freeze" type="number" min="0" max="10" step="0.5" value="0"></label>
+      <label title="Re-encodes the video at the selected cut points"><input id="precise" type="checkbox"> Precise trim</label>
+      <div id="precise-times" class="row wrap" hidden>
+        <label>Start (s) <input id="exact-start" type="number" min="0" step="0.001"></label>
+        <label>End (s) <input id="exact-end" type="number" min="0" step="0.001"></label>
+        <span class="note">Precise trim re-encodes the video.</span>
+      </div>
     </div>
     <div id="mixer" class="mixer" hidden></div>
     <div id="segments" class="segments"></div>

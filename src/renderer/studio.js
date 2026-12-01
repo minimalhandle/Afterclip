@@ -3,6 +3,9 @@ const $ = (id) => document.getElementById(id);
 let state;
 let recipeNames = '';
 let initialized = false;
+let archiveFolder;
+let previousArchive;
+const reports = [];
 // What the page last drew, so the once-a-second check only redraws when something changed, and the queue's
 // Retry buttons aren't rebuilt under the mouse.
 let shown = '';
@@ -30,12 +33,87 @@ function fileName(path) {
   return path.split(/[\\/]/).at(-1);
 }
 
+$('archive-folder').onclick = action(async () => {
+  const folder = await api.invoke('choose-archive-folder');
+  if (!folder) return;
+  archiveFolder = folder;
+  $('archive-path').textContent = folder;
+});
+
+$('archive-enable').onclick = action(async () => {
+  if (!archiveFolder) throw new Error('Choose an archive folder first.');
+  await api.invoke('configure-media-archive', { folder: archiveFolder, days: $('archive-days').valueAsNumber });
+  note('Automatic archiving is on.');
+  await refreshStudio();
+});
+
+$('archive-disable').onclick = action(async () => {
+  await api.invoke('configure-media-archive', { folder: null, days: 0 });
+  note('Automatic archiving is off. Archived items remain in the library.');
+  await refreshStudio();
+});
+
+$('archive-now').onclick = action(async () => {
+  note('Checking the library for items to archive…');
+  const count = await api.invoke('run-media-archive');
+  note(count ? `Archived ${count} items.` : 'No items moved. Automatic archiving waits while a game or recording is active.');
+});
+
+$('measure-capture').onclick = action(async () => {
+  note('Measuring capture performance…');
+  reports.push(await api.invoke('capture-performance-report'));
+  if (reports.length > 2) reports.shift();
+  const mib = (bytes) => `${(bytes / 1048576).toFixed(1)} MiB`;
+  const rows = [
+    ['Capture', (r) => `${r.width}×${r.height} at ${r.fps} FPS · ${r.encoder ?? 'Encoder unavailable'}`],
+    ['Buffer', (r) => `${r.bufferSeconds}s on ${r.diskBuffer ? 'disk' : 'RAM'}`],
+    ['Recording', (r) => r.recording ? `${r.pauseable ? 'Pause enabled' : 'Shared encoder'}${r.separateWebcam ? ' · Separate webcam' : ''}` : 'Idle'],
+    ['Capture CPU', (r) => `${r.cpu.toFixed(1)}%`], ['Peak capture memory', (r) => `${r.peakMemoryMb} MiB`],
+    ['Lagged / skipped frames', (r) => `${r.laggedFrames} / ${r.skippedFrames}`],
+    ['Buffer data written', (r) => mib(r.bufferWriteBytes)], ['Capture process I/O writes', (r) => mib(r.processWriteBytes)],
+    ['Replay saved in', (r) => `${r.saveMs} ms · ${mib(r.clipBytes)}`],
+  ];
+  const result = document.createElement('table');
+  const header = result.createTHead().insertRow();
+  for (const heading of ['Metric', ...(reports.length === 2 ? ['Previous', 'Latest'] : ['Latest'])]) {
+    const cell = document.createElement('th'); cell.textContent = heading; header.append(cell);
+  }
+  const body = result.createTBody();
+  for (const [label, value] of rows) {
+    const row = body.insertRow();
+    row.insertCell().textContent = label;
+    for (const report of reports) row.insertCell().textContent = value(report);
+  }
+  $('capture-reports').replaceChildren(result);
+  note('Capture performance report ready.');
+});
+
+$('library-backup').onclick = action(async () => {
+  note('Backing up the library…');
+  const count = await api.invoke('backup-library');
+  note(count === null ? 'Backup cancelled.' : `Backed up ${count} media files.`);
+});
+
+$('library-restore').onclick = action(async () => {
+  note('Restoring the library…');
+  const count = await api.invoke('restore-library');
+  note(count === null ? 'Restore cancelled.' : `Restored ${count} media files.`);
+});
+
 async function refreshStudio() {
   state = await api.invoke('studio-state');
   const drawn = JSON.stringify(state);
   if (drawn === shown) return;
   shown = drawn;
   const { prefs, jobs, selection } = state;
+  const archiveKey = JSON.stringify([prefs.archiveFolder, prefs.archiveDays]);
+  if (archiveKey !== previousArchive) {
+    previousArchive = archiveKey;
+    archiveFolder = prefs.archiveFolder;
+    $('archive-path').textContent = archiveFolder ?? 'Automatic archiving is off.';
+    $('archive-days').value = prefs.archiveDays || 30;
+  }
+  $('archive-now').disabled = $('archive-disable').disabled = !prefs.archiveFolder;
   if (!initialized) {
     $('recovery-seconds').value = prefs.recoverySeconds;
     $('recovery-size').value = prefs.recoveryMb || 500;

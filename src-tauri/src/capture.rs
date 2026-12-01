@@ -60,6 +60,7 @@ pub enum Watch {
     Off,
     /// Games on this PC.
     Games,
+    Manual,
     /// Nothing on this PC, because a capture card is what's recorded. With pause_without_signal, the buffer
     /// pauses while the card shows no signal.
     Card { pause_without_signal: bool, card_hdr: bool },
@@ -97,6 +98,19 @@ impl CaptureManager {
                 }
                 match watch() {
                     Watch::Games => me.tick(&engine, &mut watcher, &added_games(), &on_change),
+                    Watch::Manual => {
+                        engine.set_game(None);
+                        me.publish(&on_change, |state| {
+                            state.mode = "manual";
+                            state.app = None;
+                            state.exe = None;
+                            state.needs_admin = false;
+                            state.suggest_admin = false;
+                            state.no_picture = false;
+                            state.no_signal = false;
+                            state.suggest_card_hdr = false;
+                        });
+                    }
                     Watch::Card { pause_without_signal, card_hdr } => me.show_card(&engine, &mut watcher, pause_without_signal, card_hdr, &on_change),
                     Watch::Off => {}
                 }
@@ -120,7 +134,7 @@ impl CaptureManager {
 
     /// Says the card is being recorded. Leaving card mode restarts the engine, so game detection starts afresh then.
     fn show_card(&self, engine: &Engine, w: &mut Watcher, pause_without_signal: bool, card_hdr: bool, on_change: &impl Fn(&CaptureState)) {
-        // Any device can be behind a card, so its files are named for the card, not a console.
+        // Keep card captures grouped under CaptureCard when game folders are on.
         if w.generation != engine.generation() || w.current.is_some() {
             engine.set_game(Some(CARD_NAME.into()));
             w.card_since = Some(Instant::now());

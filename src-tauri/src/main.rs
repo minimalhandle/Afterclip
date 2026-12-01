@@ -9,9 +9,11 @@ mod data_move;
 mod deck;
 mod diagnostics;
 mod double_press;
+mod drafts;
 mod discord;
 mod elevated_task;
 mod engine;
+mod json_file;
 mod library;
 mod loud;
 mod overlaps;
@@ -20,6 +22,10 @@ mod reel;
 mod render;
 mod settings;
 mod studio;
+mod highlights;
+mod instant_replay;
+mod screenshot_ocr;
+mod library_backup;
 mod updater;
 mod upload;
 mod usage;
@@ -28,6 +34,9 @@ mod win32;
 // Parts of the app itself, split out of this file. Their items are used here as if they were still in it.
 mod app_windows;
 mod media;
+mod catalogue;
+mod media_archive;
+mod performance_report;
 mod watchers;
 pub(crate) use app_windows::*;
 pub(crate) use media::*;
@@ -79,6 +88,8 @@ const PUSH_TO_TALK_IDLE: Duration = Duration::from_millis(500);
 const WAITING_FOR_GAME: &str = "Afterclip only buffers while a game is open. Start a game, or turn this off in Settings, under Video.";
 
 struct Core {
+    catalogue: Mutex<catalogue::Catalogue>,
+    archive: media_archive::Archive,
     app: AppHandle,
     engine: Arc<Engine>,
     capture: OnceLock<Arc<CaptureManager>>,
@@ -218,7 +229,7 @@ impl Core {
     /// Where the webcam sits in what's being captured, as fractions, or None without one.
     fn camera_place(&self) -> Option<[f64; 4]> {
         let s = self.engine.current_settings();
-        if !s.camera_enabled {
+        if !s.camera_enabled || s.isolated_webcam {
             return None;
         }
         let (x, y, width, height) = s.camera_box()?;
@@ -262,35 +273,54 @@ impl Core {
             return self.save_clip(seconds, false);
         }
         let now = Instant::now();
+        let generation = self.engine.generation();
         let (earlier, press) = {
             let mut last = self.last_clip_press.lock().unwrap();
-            let earlier = last.take().and_then(|e| double_press::extended_seconds(&e, now, seconds).map(|s| (e, s)));
-            let press = Arc::new(double_press::Press::new(now, earlier.as_ref().map_or(seconds, |(_, s)| *s)));
+            let earlier = last.take().and_then(|e| double_press::extended_seconds(&e, now, seconds, generation).map(|s| (e, s)));
+            let press = Arc::new(double_press::Press::new(now, earlier.as_ref().map_or(seconds, |(_, s)| *s), generation));
             *last = Some(Arc::clone(&press));
             (earlier.map(|(e, _)| e), press)
         };
-        let result = self.save_clip(press.seconds, false);
-        press.finish(result.as_ref().ok().map(|r| PathBuf::from(&r.file)));
+        let result = self.save_clip_inner(press.seconds, false, None, "Clip saved");
+        press.finish(result.as_ref().ok().cloned());
         let result = result?;
         if let Some(earlier) = earlier {
             self.replace_earlier_clip(&earlier, &result);
         }
+        self.schedule_storage_rules();
         Ok(result)
     }
 
     /// Moves the clip an earlier press saved to the Recycle Bin, now a longer one covers it, giving the longer
     /// one its star and tags.
     fn replace_earlier_clip(&self, earlier: &double_press::Press, longer: &ClipResult) {
-        let Some(old) = earlier.wait(double_press::WAIT_FOR_EARLIER) else { return };
+        let Some(previous) = earlier.wait(double_press::WAIT_FOR_EARLIER) else { return };
+        if previous.generation.is_none() || previous.generation != longer.generation || longer.actual_seconds < previous.actual_seconds {
+            return;
+        }
+        let old = PathBuf::from(previous.file);
         let new = PathBuf::from(&longer.file);
         if same_path(&old, &new) {
+            return;
+        }
+        let _storage = self.storage_lock.lock().unwrap();
+        let stamp = |p: &Path| {
+            let metadata = fs::metadata(p).ok()?;
+            Some((metadata.len(), metadata.modified().ok()?))
+        };
+        let (Some(old_stamp), Some(new_stamp)) = (stamp(&old), stamp(&new)) else { return };
+        if !self.engine.covers(&old, &new) || stamp(&old) != Some(old_stamp) || stamp(&new) != Some(new_stamp) {
+            self.log_ui("Kept both clips because the later clip did not cover the earlier one");
             return;
         }
         let name = |p: &Path| p.file_name().unwrap_or_default().to_string_lossy().into_owned();
         {
             let mut library = self.library.lock().unwrap();
             library.carry_over(&name(&old), &name(&new));
-            let _ = library.save(&self.library_file);
+            if let Err(error) = library.save(&self.library_file) {
+                self.log_ui(&format!("Kept both clips because their metadata could not be saved: {error}"));
+                return;
+            }
         }
         match remove_media(self, &old) {
             Ok(()) => {
@@ -307,6 +337,19 @@ impl Core {
 
     /// Saves a clip, optionally tagged, and confirms it with `note`.
     fn save_clip_as(&self, seconds: i64, star: bool, tag: Option<&str>, note: &str) -> Result<ClipResult, String> {
+        let result = self.save_clip_inner(seconds, star, tag, note)?;
+        self.schedule_storage_rules();
+        Ok(result)
+    }
+
+    fn schedule_storage_rules(&self) {
+        if let Some(core) = self.app.try_state::<Shared>() {
+            let core: Shared = Arc::clone(&core);
+            thread::spawn(move || enforce_storage_rules(&core));
+        }
+    }
+
+    fn save_clip_inner(&self, seconds: i64, star: bool, tag: Option<&str>, note: &str) -> Result<ClipResult, String> {
         if self.paused.load(Ordering::SeqCst) {
             return Err(self.fail("clip", WAITING_FOR_GAME.into()));
         }
@@ -320,11 +363,16 @@ impl Core {
         } else {
             seconds
         };
+        self.save_clip_now(seconds, star, tag, note)
+    }
+
+    fn save_clip_now(&self, seconds: i64, star: bool, tag: Option<&str>, note: &str) -> Result<ClipResult, String> {
         let camera = self.camera_place();
         // A concurrent clean-up must see the star before it can consider the new file.
         let storage_guard = star.then(|| self.storage_lock.lock().unwrap());
         match self.engine.clip(seconds) {
             Ok(result) => {
+                self.catalogue.lock().unwrap().invalidate();
                 self.remember_camera(Path::new(&result.file), camera);
                 if star || tag.is_some() {
                     let name = Path::new(&result.file).file_name().unwrap_or_default().to_string_lossy().into_owned();
@@ -350,10 +398,6 @@ impl Core {
                     "kind": "clip", "ok": true, "short": short, "file": result.file,
                     "requestedSeconds": result.requested_seconds, "actualSeconds": result.actual_seconds,
                 }));
-                if let Some(core) = self.app.try_state::<Shared>() {
-                    let core: Shared = Arc::clone(&core);
-                    thread::spawn(move || enforce_storage_rules(&core));
-                }
                 Ok(result)
             }
             Err(message) => {
@@ -482,6 +526,7 @@ impl Core {
         }
         match self.engine.screenshot() {
             Ok(file) => {
+                self.catalogue.lock().unwrap().invalidate();
                 self.tone(&[1320.0]);
                 if self.settings.lock().unwrap().toast_enabled {
                     win32::show_toast("Screenshot saved");
@@ -691,6 +736,7 @@ impl Core {
 
     /// Lets the editor window load videos from the output folders, and nothing else.
     fn allow_media_folders(&self) {
+        self.catalogue.lock().unwrap().invalidate();
         let scope = self.app.asset_protocol_scope();
         // With game folders, files can be one folder down.
         let _ = scope.allow_directory(self.engine.clips_dir(), true);
@@ -705,7 +751,7 @@ impl ApiHandlers for Api {
     fn recipe_last_clip(&self, name: &str) -> Result<Value, String> {
         let payload = ShareArgs {
             file: last_clip(&self.0)?, action: "recipe".into(), start: None, end: None,
-            tracks: Vec::new(), webhook: 0, even: None, max_mb: None, layout: None, recipe: Some(name.into()),
+            tracks: Vec::new(), webhook: 0, even: None, max_mb: None, layout: None, recipe: Some(name.into()), precise: false,
         };
         run_share(&self.0, payload).map(|output| json!({ "file": output }))
     }
@@ -886,6 +932,12 @@ fn register_hotkeys(core: &Shared) {
         let core = Arc::clone(core);
         thread::spawn(move || { let _ = core.toggle_record(); });
     }));
+    register(&settings.replay_hotkey, Box::new(|core| {
+        let core = Arc::clone(core);
+        thread::spawn(move || {
+            if let Err(error) = instant_replay::show(&core) { core.fail("replay", error); }
+        });
+    }));
     register(&settings.mic_hotkey, Box::new(|core| {
         let core = Arc::clone(core);
         thread::spawn(move || { let _ = core.toggle_mic(); });
@@ -935,19 +987,27 @@ struct EstimateArgs {
     bitrate_kbps: i64,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 struct ExportSegment {
     file: String,
     start: f64,
     end: f64,
+    #[serde(default = "normal_speed")]
+    speed: f64,
+    #[serde(default)]
+    freeze: f64,
 }
 
-#[derive(Deserialize)]
-struct ExportArgs {
+fn normal_speed() -> f64 { 1.0 }
+
+#[derive(Deserialize, Serialize)]
+pub(crate) struct ExportArgs {
     segments: Vec<ExportSegment>,
     /// Each audio track's volume, where 1 leaves it untouched and 0 removes it.
     #[serde(default)]
     gains: Vec<f64>,
+    #[serde(default)]
+    precise: bool,
 }
 
 #[derive(Deserialize)]
@@ -973,8 +1033,19 @@ struct RenameArgs {
 fn state(core: tauri::State<Shared>) -> Value {
     let settings = core.settings.lock().unwrap().clone();
     let mut media = list_media(&core);
-    let storage_used: u64 = media.iter().map(|m| m.size).sum();
-    media.truncate(MAX_LISTED_MEDIA);
+    let storage_used: u64 = media.iter().filter(|m| !m.archived).map(|m| m.size).sum();
+    let session = core.last_session.lock().unwrap().clone();
+    let session_info = session.as_ref().map(|session| {
+        let mut count = 0;
+        let mut games = std::collections::BTreeSet::new();
+        for item in media.iter().filter(|item| item.kind == "clip" && (session.start_ms..=session.end_ms).contains(&item.mtime)) {
+            count += 1;
+            games.insert(item.game_name());
+        }
+        json!({ "startMs": session.start_ms, "endMs": session.end_ms, "clips": count,
+            "game": (games.len() == 1).then(|| games.first().copied()).flatten() })
+    });
+    media.truncate(RECENT_MEDIA);
     json!({
         "estimateMb": estimate_buffer_mb(settings.buffer_seconds, settings.bitrate_kbps),
         "encoderInUse": core.engine.encoder_in_use(),
@@ -992,7 +1063,7 @@ fn state(core: tauri::State<Shared>) -> Value {
         "patchNotes": updater::patch_notes(&core.app.package_info().version.to_string()),
         "streamDeck": stream_deck_json(&core, &settings),
         "remote": remote_json(&core),
-        "lastSession": *core.last_session.lock().unwrap(),
+        "lastSession": session_info,
     })
 }
 
@@ -1029,6 +1100,11 @@ fn clip(core: tauri::State<Shared>, payload: i64) -> Result<ClipResult, String> 
 #[tauri::command(async)]
 fn toggle_record(core: tauri::State<Shared>) -> Result<Value, String> {
     core.toggle_record().map(|recording| json!({ "recording": recording }))
+}
+
+#[tauri::command(async)]
+fn pause_recording(core: tauri::State<Shared>) -> Result<(), String> {
+    core.engine.pause_recording()
 }
 
 #[tauri::command(async)]
@@ -1171,6 +1247,7 @@ fn set_tags(core: tauri::State<Shared>, payload: TagArgs) -> Result<Vec<String>,
 
 #[tauri::command(async)]
 fn rename_clip(core: tauri::State<Shared>, payload: RenameArgs) -> Result<String, String> {
+    if core.archive.contains(Path::new(&payload.file)) { return Err("Bring this item back to this PC before renaming it.".into()); }
     let path = own_media(&core, &payload.file)?;
     let stem = clean_file_stem(&payload.name)?;
     let extension = path.extension().unwrap_or_default().to_string_lossy().into_owned();
@@ -1186,6 +1263,7 @@ fn rename_clip(core: tauri::State<Shared>, payload: RenameArgs) -> Result<String
     }
     fs::rename(&path, &target).map_err(|e| format!("Could not rename this clip: {e}"))?;
     let _ = fs::rename(studio::bookmark_file(&path), studio::bookmark_file(&target));
+    if let Err(error) = drafts::rename_media(&path, &target) { core.log_ui(&error); }
     forget_thumbnails(&core, &old_name);
     let mut library = core.library.lock().unwrap();
     library.rename(&old_name, &new_name, payload.game);
@@ -1247,6 +1325,8 @@ struct ShareArgs {
     layout: Option<advanced::Layout>,
     #[serde(default)]
     recipe: Option<String>,
+    #[serde(default)]
+    precise: bool,
 }
 
 /// Trims a clip, or makes a copy to share from part of it, from Edit and share. The original is never changed.
@@ -1257,6 +1337,7 @@ fn share_clip(core: tauri::State<Shared>, payload: ShareArgs) -> Result<Option<S
 }
 
 fn run_share(core: &Shared, mut payload: ShareArgs) -> Result<Option<String>, String> {
+    if core.archive.contains(Path::new(&payload.file)) { return Err("Bring this item back to this PC before making a share copy.".into()); }
     let path = own_media(&core, &payload.file)?;
     if let Some(name) = &payload.recipe {
         let settings = core.settings.lock().unwrap();
@@ -1290,7 +1371,7 @@ fn run_share(core: &Shared, mut payload: ShareArgs) -> Result<Option<String>, St
         (None, None) => None,
         (start, end) => {
             let (start, end) = (start.unwrap_or(0.0).max(0.0), end.unwrap_or(-1.0));
-            if end >= 0.0 && end - start < 0.5 {
+            if end >= 0.0 && (end <= start || (!payload.precise && end - start < 0.5)) {
                 return Err("Keep at least half a second.".into());
             }
             Some((start, end))
@@ -1298,17 +1379,17 @@ fn run_share(core: &Shared, mut payload: ShareArgs) -> Result<Option<String>, St
     };
     if payload.action == "trim" {
         let Some((start, end)) = range else { return Err("Choose the part to keep first.".into()) };
-        let made = core.engine.trim_copy(&path, start, end, None).map_err(|message| core.fail("trimmed", message))?;
+        let made = trim_share(core, &path, start, end, None, payload.precise).map_err(|message| core.fail("trimmed", message))?;
         core.remember_camera(&made, core.camera_of(&path));
         let _ = core.app.emit("feedback", json!({ "kind": "trimmed", "ok": true, "file": made }));
         enforce_storage_rules(&core);
         return Ok(Some(made.to_string_lossy().into_owned()));
     }
-    // A copy of part of a clip is made from a lossless trim, which is thrown away afterwards.
+    // A copy of part of a clip is trimmed into a temporary file first.
     let part = match range {
         Some((start, end)) => {
             let scratch = core.engine.scratch_file("part.mp4").map_err(|message| core.fail(&payload.action, message))?;
-            Some(core.engine.trim_copy(&path, start, end, Some(scratch)).map_err(|message| core.fail(&payload.action, message))?)
+            Some(trim_share(core, &path, start, end, Some(scratch), payload.precise).map_err(|message| core.fail(&payload.action, message))?)
         }
         None => None,
     };
@@ -1352,6 +1433,14 @@ fn run_share(core: &Shared, mut payload: ShareArgs) -> Result<Option<String>, St
         enforce_storage_rules(core);
     }
     result
+}
+
+fn trim_share(core: &Core, file: &Path, start: f64, end: f64, output: Option<PathBuf>, precise: bool) -> Result<PathBuf, String> {
+    if precise {
+        render::precise(core, &[(file.to_path_buf(), start, end)], &[], output)
+    } else {
+        core.engine.trim_copy(file, start, end, output)
+    }
 }
 
 fn fit_vertical(core: &Core, vertical: &Path, mb: u64) -> Result<PathBuf, String> {
@@ -1485,14 +1574,18 @@ fn import_settings(core: tauri::State<Shared>, payload: Option<String>) -> Resul
             }
         }
     };
-    let current = core.settings.lock().unwrap().clone();
-    apply_settings(&core, current.imported(&file)?)?;
+    apply_settings(&core, |current| current.imported(&file))?;
     Ok(true)
 }
 
 #[tauri::command(async)]
 fn camera_choices(core: tauri::State<Shared>) -> Result<Value, String> {
     core.engine.camera_choices()
+}
+
+#[tauri::command(async)]
+fn capture_targets(core: tauri::State<Shared>) -> Result<Value, String> {
+    core.engine.capture_targets()
 }
 
 /// A small live copy of the capture card's picture for the panel, as RGBA pixels in base64. Empty until the
@@ -1589,34 +1682,53 @@ fn audio_choices(core: tauri::State<Shared>) -> Result<Value, String> {
 
 #[tauri::command(async)]
 fn save_settings(core: tauri::State<Shared>, payload: Settings) -> Result<Value, String> {
-    apply_settings(&core, payload)
+    apply_settings(&core, |current| Ok(Settings {
+        record_this_pc: payload.capture_card && current.capture_card && current.record_this_pc,
+        ..payload
+    }))
+}
+
+#[tauri::command(async)]
+fn switch_capture_source(core: tauri::State<Shared>, payload: Option<i64>) -> Result<(), String> {
+    if payload.is_some_and(|seconds| !matches!(seconds, 0 | 30)) {
+        return Err("Choose the last 30 seconds or the whole buffer.".into());
+    }
+    switch_card(&core, payload).map(|_| ())
 }
 
 /// Switches between recording this PC and the capture card, and remembers it. Capture restarts, which
 /// empties the buffer. Returns whether the card is now recorded.
 fn toggle_card(core: &Shared) -> Result<bool, String> {
-    let current = core.settings.lock().unwrap().clone();
-    if current.capture_card_device.is_empty() {
-        return Err(core.fail("card", "Choose a capture card in Settings, under Video.".into()));
-    }
-    if core.engine.status().recording {
-        return Err(core.fail("card", "Stop recording before switching to or from the capture card.".into()));
-    }
-    let on = !current.capture_card;
-    let toast = current.toast_enabled;
-    apply_settings(core, Settings { capture_card: on, ..current }).map_err(|message| core.fail("card", message))?;
-    refresh_tray(core);
+    switch_card(core, None)
+}
+
+fn switch_card(core: &Shared, replay: Option<i64>) -> Result<bool, String> {
+    let (mut on, mut toast) = (false, false);
+    let mut saved = false;
+    apply_settings(core, |current| {
+        if current.capture_card_device.is_empty() {
+            return Err("Choose a capture card in Settings, under Video.".into());
+        }
+        if core.engine.status().recording {
+            return Err("Stop recording before switching to or from the capture card.".into());
+        }
+        if let Some(seconds) = replay {
+            if !core.engine.status().buffering {
+                return Err("There is no replay buffer to save. Choose Switch only to change sources.".into());
+            }
+            core.save_clip_now(seconds, false, None, "Replay saved")?;
+            saved = true;
+        }
+        on = !current.records_card();
+        toast = current.toast_enabled;
+        Ok(Settings { capture_card: true, record_this_pc: !on, ..current.clone() })
+    }).map_err(|message| core.fail("card", if saved { format!("Replay saved. Could not switch sources: {message}") } else { message }))?;
     core.tone(if on { &[440.0, 660.0] } else { &[660.0, 440.0] });
     if toast {
         win32::show_toast(if on { "Recording the capture card" } else { "Recording this PC" });
     }
-    let _ = core.app.emit("feedback", json!({ "kind": "card", "ok": true, "cardOn": on }));
+    let _ = core.app.emit("feedback", json!({ "kind": "card", "ok": true, "cardOn": on, "replaySaved": saved }));
     Ok(on)
-}
-
-/// The name of a capture card device from its id, which is its name, a colon, then its path.
-fn device_name(id: &str) -> &str {
-    id.split(':').next().unwrap_or(id).trim()
 }
 
 /// A mic source that is really the capture card's audio, which would record the card's sound twice. A source
@@ -1627,7 +1739,7 @@ fn doubled_card_audio(settings: &Settings) -> Option<String> {
         return None;
     }
     let squash = |name: &str| name.to_lowercase().chars().filter(char::is_ascii_alphanumeric).collect::<String>();
-    let (card, card_audio) = (squash(device_name(video)), squash(device_name(audio)));
+    let (card, card_audio) = (squash(engine::directshow_device_name(video)), squash(engine::directshow_device_name(audio)));
     settings.audio_sources.iter().filter(|s| s.kind == "input").find_map(|source| {
         let name = if source.device.is_empty() || source.device == "default" { win32::default_input_name()? } else { source.label.clone() };
         let heard = squash(&name);
@@ -1636,10 +1748,11 @@ fn doubled_card_audio(settings: &Settings) -> Option<String> {
 }
 
 /// Saves new settings and applies them, restarting capture only if something needs it.
-fn apply_settings(core: &Shared, payload: Settings) -> Result<Value, String> {
+fn apply_settings(core: &Shared, change: impl FnOnce(&Settings) -> Result<Settings, String>) -> Result<Value, String> {
     let core: Shared = Arc::clone(core);
-    let mut clean = payload.resolved_for(win32::primary_display_mode()).sanitized();
+    let _applying = core.restart_lock.lock().unwrap();
     let current = core.settings.lock().unwrap().clone();
+    let mut clean = change(&current)?.resolved_for(win32::primary_display_mode()).sanitized();
     clean.share_recipes = current.share_recipes.clone();
     clean.vertical_layouts = current.vertical_layouts.clone();
     // The form can hold an older value, because the mic key changes this at any time.
@@ -1666,6 +1779,9 @@ fn apply_settings(core: &Shared, payload: Settings) -> Result<Value, String> {
     win32::set_toast_corner(&clean.toast_corner);
     let clean_size = (clean.width, clean.height, clean.fps);
     let (clean_camera, clean_push_to_talk) = (clean.camera_enabled, clean.push_to_talk);
+    let card_volume = (clean.card_audio_volume != current.card_audio_volume && effective.card().is_some()).then_some(clean.card_audio_volume);
+    let tray_changed = clean.records_card() != current.records_card()
+        || clean.capture_card_device.is_empty() != current.capture_card_device.is_empty();
     *core.settings.lock().unwrap() = clean;
     if remote_changed {
         sync_remote_api(&core);
@@ -1674,6 +1790,9 @@ fn apply_settings(core: &Shared, payload: Settings) -> Result<Value, String> {
         usage::nudge();
     }
     register_hotkeys(&core);
+    if tray_changed {
+        refresh_tray(&core);
+    }
     if restart {
         let again = Arc::clone(&core);
         thread::spawn(move || {
@@ -1696,6 +1815,9 @@ fn apply_settings(core: &Shared, payload: Settings) -> Result<Value, String> {
         // Push-to-talk, or the webcam, may have just been turned on or off.
         if core.engine.status().buffering {
             let _ = core.engine.set_mic_muted(silenced);
+            if let Some(volume) = card_volume {
+                let _ = core.engine.set_volume(-2, volume);
+            }
             if clean_camera != current.camera_enabled {
                 let _ = core.engine.set_camera(clean_camera);
             }
@@ -1805,7 +1927,11 @@ struct ShareSource {
 #[tauri::command(async)]
 fn open_share(core: tauri::State<Shared>, payload: ShareSource) -> Result<(), String> {
     own_media(&core, &payload.file)?;
-    *core.share_file.lock().unwrap() = Some(payload);
+    {
+        let mut source = core.share_file.lock().unwrap();
+        *source = Some(payload);
+        *core.angle_file.lock().unwrap() = None;
+    }
     if let Some(window) = core.app.get_webview_window(SHARE) {
         let _ = window.emit("share-source", ());
         let _ = window.show();
@@ -1837,13 +1963,19 @@ fn share_source(core: tauri::State<Shared>) -> Result<Value, String> {
         "canUpload": !settings.upload_url.is_empty(),
         "game": source.game, "at": source.at, "even": settings.even_audio,
         "recipes": settings.share_recipes, "layout": settings.vertical_layouts.get(&source.game),
-        "hasBookmarks": studio::bookmark_file(path).is_file()
+        "hasBookmarks": studio::bookmark_file(path).is_file(),
+        "isRecording": path.starts_with(core.engine.recordings_dir())
     }))
 }
 
 #[tauri::command(async)]
 fn share_duration(core: tauri::State<Shared>, payload: String) -> Result<f64, String> {
     core.engine.duration(&own_media(&core, &payload)?)
+}
+
+#[tauri::command(async)]
+fn share_video_tracks(core: tauri::State<Shared>, payload: String) -> Result<u32, String> {
+    core.engine.video_track_count(&own_media(&core, &payload)?)
 }
 
 #[tauri::command(async)]
@@ -1923,10 +2055,19 @@ fn export_edit(core: tauri::State<Shared>, payload: ExportArgs) -> Result<String
         return Err("Add a clip first".into());
     }
     let mut segments = Vec::with_capacity(payload.segments.len());
+    let mut effects = Vec::with_capacity(payload.segments.len());
     for segment in &payload.segments {
+        if ![0.25, 0.5, 0.75, 1.0].contains(&segment.speed) || !(0.0..=10.0).contains(&segment.freeze) {
+            return Err("Choose a supported playback speed and a freeze of up to 10 seconds.".into());
+        }
         segments.push((own_media(&core, &segment.file)?, segment.start.max(0.0), segment.end));
+        effects.push((segment.speed, segment.freeze));
     }
-    let file = core.engine.export_segments(&segments, &payload.gains)?;
+    let file = if payload.precise || effects.iter().any(|effect| *effect != (1.0, 0.0)) {
+        render::precise_with_effects(&core, &segments, &payload.gains, None, &effects)?
+    } else {
+        core.engine.export_segments(&segments, &payload.gains)?
+    };
     let _ = core.app.emit("feedback", json!({ "kind": "exported", "ok": true, "file": file }));
     enforce_storage_rules(&core);
     Ok(file.to_string_lossy().into_owned())
@@ -2040,7 +2181,7 @@ mod tests {
     #[test]
     fn storage_rules_keep_favourites_and_tagged_clips_when_asked() {
         let media = |favourite: bool, tags: &[&str]| Media {
-            file: "a.mp4".into(), name: "a.mp4".into(), size: 1, mtime: 0.0, kind: "clip", favourite, game: None,
+            file: "a.mp4".into(), name: "a.mp4".into(), size: 1, mtime: 0.0, kind: "clip", favourite, game: None, archived: false, available: true,
             tags: tags.iter().map(|t| t.to_string()).collect(),
         };
         assert!(kept_by_rules(&media(true, &[]), false));
@@ -2115,9 +2256,17 @@ fn main() {
         .invoke_handler(tauri::generate_handler![
             state, estimate, installed_memory_mb, clip, share_clip, toggle_record, toggle_mic, toggle_clean_mic, add_marker, screenshot, set_volume, set_meters, levels, loud_level, stats, close_panel, open, reveal, start_drag, trash, restore, dismiss_session, set_favourite, set_tags, rename_clip, clip_tracks, check_update, install_update, skip_update, dismiss_patch_notes, install_stream_deck_plugin, dismiss_stream_deck_plugin, media::thumbnail, media::preview_strip, media::find_overlaps, media::keep_overlap, media::clip_loudness, pick_folder, save_diagnostics, new_api_key, export_settings,
  import_settings, running_apps, pick_game, audio_choices, camera_choices, card_choices, card_preview, card_modes, display_info,
-            save_settings, restart_admin, window_ready, open_editor, editor_files, export_edit,
+            save_settings, switch_capture_source, restart_admin, window_ready, open_editor, editor_files, export_edit,
             open_share, share_source, share_duration, save_share_recipe, delete_share_recipe,
+            highlights::recording_markers, highlights::export_highlights,
+            instant_replay::show_replay, capture_targets, pause_recording,
+            library_backup::backup_library, library_backup::restore_library,
+            media_archive::choose_archive_folder, media_archive::configure_media_archive, media_archive::run_media_archive, media_archive::bring_media_back,
+            performance_report::capture_performance_report,
+            share_video_tracks, render::export_webcam,
+            screenshot_ocr::screenshots_to_index, screenshot_ocr::screenshot_image, screenshot_ocr::save_screenshot_text, screenshot_ocr::screenshot_index_busy,
             save_game_layout, pick_angle, sync_angle,
+            media::media_page, drafts::save_timeline_draft, drafts::load_timeline_draft, drafts::save_share_draft, drafts::load_share_draft,
             studio::open_studio, studio::studio_state, studio::configure_recovery, studio::checkpoint_now, studio::restore_replay,
             studio::import_clips, studio::set_watch_folder, studio::clip_bookmarks,
             studio::phone_share, studio::stop_phone_share, studio::enqueue_batch, studio::control_batch,
@@ -2148,7 +2297,7 @@ fn main() {
             let (width, height) = win32::primary_monitor_size();
             let videos = app.path().video_dir().unwrap_or_else(|_| home.clone());
             // Native settings are worked out again at every start, in case the monitor changed.
-            let first_start = !settings_file.exists();
+            let first_start = !json_file::exists(&settings_file);
             let mut settings = Settings::load(&settings_file, Settings::defaults(&videos, width, height))
                 .resolved_for(win32::primary_display_mode());
             // Patch notes are for people who updated, not for a fresh install.
@@ -2186,6 +2335,7 @@ fn main() {
                 match event {
                     EngineEvent::Status(status) => { let _ = events.emit("status", status); }
                     EngineEvent::RecordingSaved(file) => {
+                        if let Some(core) = events.try_state::<Shared>() { core.catalogue.lock().unwrap().invalidate(); }
                         let _ = events.emit("feedback", json!({ "kind": "recording-saved", "ok": true, "file": file }));
                     }
                     EngineEvent::Warning(message) => {
@@ -2196,6 +2346,8 @@ fn main() {
 
             let _ = fs::create_dir_all(&home);
             let core: Shared = Arc::new(Core {
+                catalogue: Mutex::new(catalogue::Catalogue::default()),
+                archive: media_archive::Archive::load(home.join("archive.json")),
                 app: handle.clone(),
                 engine: Arc::clone(&engine),
                 capture: OnceLock::new(),
@@ -2257,6 +2409,8 @@ fn main() {
                         Watch::Off
                     } else if s.card().is_some() {
                         Watch::Card { pause_without_signal: s.card_pause_without_signal, card_hdr: s.card_hdr }
+                    } else if s.manual_target.is_some() {
+                        Watch::Manual
                     } else {
                         Watch::Games
                     }
@@ -2342,6 +2496,7 @@ fn main() {
                 thread::sleep(SWEEP_THUMBNAILS_EVERY.saturating_sub(SWEEP_THUMBNAILS_AFTER));
             });
             core.allow_media_folders();
+            core.archive.allow_files(&core);
             // Audio devices that got new ids, such as after a driver reinstall, are saved under them, so the
             // settings show what's really recorded. The engine finds them again by name on every start too.
             {

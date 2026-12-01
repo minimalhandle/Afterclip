@@ -30,6 +30,9 @@ function setupShareTools(source) {
   setLayout(source.layout || null);
   setupExtras();
   $('show-bookmarks').hidden = !source.hasBookmarks;
+  $('show-highlights').hidden = !source.isRecording;
+  $('highlights').hidden = true;
+  $('show-highlights').setAttribute('aria-expanded', 'false');
   if (!source.hasBookmarks) {
     $('bookmarks').hidden = true;
     $('show-bookmarks').setAttribute('aria-expanded', 'false');
@@ -41,7 +44,7 @@ function setupShareTools(source) {
   }
 }
 
-const optionNames = ['recipes', 'layout', 'angles', 'edits', 'bookmarks', 'phone'];
+const optionNames = ['recipes', 'layout', 'angles', 'edits', 'bookmarks', 'highlights', 'phone'];
 for (const name of optionNames) {
   $('show-' + name).onclick = () => {
     const opening = $(name).hidden;
@@ -52,6 +55,7 @@ for (const name of optionNames) {
     layoutPreview.hidden = $('layout').hidden;
     pinSelection.hidden = true;
     if ($('angles').hidden) showAngle(false);
+    if (name === 'highlights' && opening) loadHighlightMarkers();
     drawLayout();
   };
 }
@@ -65,6 +69,10 @@ function renderRecipes(selected = '') {
   $('recipe-list').value = selected;
   $('recipe-run').disabled = !selected;
   $('recipe-delete').disabled = !selected;
+  const choice = $('highlight-recipe');
+  const previous = choice.value;
+  choice.replaceChildren(new Option('No share recipe', ''), ...recipes.map((recipe) => new Option(recipe.name, recipe.name)));
+  choice.value = recipes.some((recipe) => recipe.name === previous) ? previous : '';
 }
 
 $('recipe-list').onchange = () => {

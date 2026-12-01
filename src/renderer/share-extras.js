@@ -2,6 +2,8 @@ let blurRegion = null;
 let cuts = [];
 let phoneTimer = null;
 
+$('export-webcam').onclick = () => runEdit('export-webcam', clip.file, 'Exporting webcam video…');
+
 function setupExtras() {
   blurRegion = null;
   pinSelection.hidden = true;
@@ -13,10 +15,74 @@ function setupExtras() {
     ...(tracks.length ? tracks.map((track, index) => new Option(index === 0 ? 'Main mix' : 'Track ' + (index + 1), index))
       : [new Option('Main mix', '0')]));
   $('bookmark-results').replaceChildren();
+  $('highlight-markers').replaceChildren();
+  $('highlight-recipe').value = '';
+  renderActions();
   $('angle-follow').checked = false;
   cuts = [];
   renderCuts();
 }
+
+async function editDraft(task) {
+  if (busy || !clip) return;
+  const source = clip;
+  const generation = request;
+  busy = true;
+  renderActions();
+  try {
+    await task(source, () => generation === request);
+  } catch (error) {
+    if (generation === request) note(error.message, true);
+  } finally {
+    busy = false;
+    renderActions();
+  }
+}
+
+$('share-save-draft').onclick = () => editDraft(async (source, current) => {
+  const channel = source.channels.find((item) => item.index === Number($('share-webhook').value));
+  const edit = {
+    start, end, precise: preciseTrim(), tracks: selectedTracks(), channel: channel?.name,
+    layout: activeLayout, blurRegion, redactFrom: $('redact-from').value, redactTo: $('redact-to').value,
+    redactAudio: $('redact-audio').value, redactTrack: $('redact-track').value,
+    cuts, angleOffset: $('angle-offset').value, angleAudio: $('angle-audio').checked,
+  };
+  await api.invoke('save-share-draft', { file: source.file, edit, includeAngle: !!angle.getAttribute('src') });
+  if (current()) note('Draft saved for this clip.');
+});
+
+$('share-load-draft').onclick = () => editDraft(async (source, current) => {
+  const draft = await api.invoke('load-share-draft', source.file);
+  if (!current()) return;
+  if (!draft) return note('There is no saved draft for this clip yet.');
+  const { edit } = draft;
+  end = Math.min(duration, edit.end);
+  start = Math.min(edit.start, end);
+  $('share-precise').checked = edit.precise;
+  const trackBoxes = [...$('share-track-list').querySelectorAll('input')];
+  for (const box of trackBoxes) box.checked = edit.tracks.includes(Number(box.value));
+  const channel = source.channels.find((item) => item.name === edit.channel);
+  if (channel) $('share-webhook').value = channel.index;
+  setLayout(edit.layout);
+  blurRegion = edit.blurRegion;
+  $('redact-from').value = edit.redactFrom;
+  $('redact-to').value = edit.redactTo;
+  $('redact-audio').value = edit.redactAudio;
+  $('redact-track').value = edit.redactTrack;
+  showAngle(false);
+  if (draft.angle) angle.src = api.videoUrl(draft.angle);
+  else { angle.removeAttribute('src'); angle.load(); }
+  $('angle-offset').value = edit.angleOffset;
+  $('angle-audio').checked = edit.angleAudio;
+  cuts = edit.cuts;
+  updateAngleButtons();
+  renderCuts();
+  renderTrim();
+  video.pause();
+  seek(start);
+  const warning = draft.missingAngle ? ' The second angle is unavailable.' : '';
+  note('Draft loaded.' + warning, draft.missingAngle);
+});
 
 function setBlurRegion(rect) {
   blurRegion = rect;
@@ -119,6 +185,58 @@ $('bookmark-load').onclick = withNote(async () => {
   });
   $('bookmark-results').replaceChildren(...rows);
   if (!rows.length) $('bookmark-results').textContent = 'No automatic bookmarks in this recording.';
+});
+
+function loadHighlightMarkers() {
+  const list = $('highlight-markers');
+  if (list.childElementCount || !clip) return;
+  const source = clip;
+  list.textContent = 'Loading markers…';
+  api.invoke('recording-markers', source.file).then((marks) => {
+    if (source !== clip) return;
+    list.replaceChildren(...marks.map((mark, index) => {
+      const row = document.createElement('div');
+      row.className = 'row highlight-marker';
+      const box = document.createElement('input');
+      box.type = 'checkbox';
+      box.value = index;
+      const title = mark.title || `Marker ${index + 1}`;
+      box.setAttribute('aria-label', `Include ${title} at ${clock(mark.time)}`);
+      box.onchange = renderActions;
+      const preview = document.createElement('button');
+      preview.className = 'small';
+      preview.textContent = `${clock(mark.time)} · ${title}`;
+      preview.onclick = () => seek(Math.min(mark.time, duration));
+      const result = document.createElement('span');
+      result.className = 'note';
+      row.append(box, preview, result);
+      return row;
+    }));
+    if (!marks.length) list.textContent = 'This recording has no markers.';
+    renderActions();
+  }).catch((error) => {
+    if (source === clip) list.textContent = error.message;
+  });
+}
+
+$('highlight-export').onclick = () => editDraft(async (source, current) => {
+  const selected = [...$('highlight-markers').querySelectorAll('input:checked')];
+  if (!selected.length) return;
+  const recipe = $('highlight-recipe').value || null;
+  note(recipe ? 'Exporting highlights and running the share recipe…' : 'Exporting highlights…');
+  const results = await api.invoke('export-highlights', { file: source.file, markers: selected.map((box) => Number(box.value)),
+    before: $('highlight-before').valueAsNumber, after: $('highlight-after').valueAsNumber, precise: preciseTrim(), recipe });
+  if (!current()) return;
+  for (const result of results) {
+    const box = selected.find((item) => Number(item.value) === result.marker);
+    if (result.file) box.checked = false;
+    const detail = box.parentElement.querySelector('.note');
+    detail.textContent = result.error ? `${result.file ? 'Clip saved. Recipe: ' : ''}${result.error}` : recipe ? 'Saved · recipe finished' : 'Saved';
+    detail.classList.toggle('warn', !!result.error);
+  }
+  const saved = results.filter((result) => result.file).length;
+  const failures = results.filter((result) => result.error).length;
+  note(`Saved ${saved} of ${results.length} highlights to Clips.${failures ? ` ${failures} with errors. See the marker list.` : ''}`, !!failures);
 });
 
 function clearPhoneLink(text) {

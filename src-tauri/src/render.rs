@@ -27,7 +27,7 @@ struct AudioEdit {
     to: f64,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 pub struct AngleCut {
     time: f64,
     angle: u8,
@@ -124,6 +124,12 @@ fn video_encoder(args: &mut Vec<OsString>) {
 }
 
 fn finish(core: &Shared, source: &Path, label: &str, rendered: &Path) -> Result<String, String> {
+    let output = publish(core, source, label, rendered)?;
+    let _ = core.app.emit("studio-import", 1);
+    Ok(output.to_string_lossy().into_owned())
+}
+
+fn publish(core: &Core, source: &Path, label: &str, rendered: &Path) -> Result<PathBuf, String> {
     let clips = core.engine.clips_dir();
     fs::create_dir_all(&clips).map_err(|e| e.to_string())?;
     let stem = source.file_stem().unwrap_or_default().to_string_lossy();
@@ -132,8 +138,101 @@ fn finish(core: &Shared, source: &Path, label: &str, rendered: &Path) -> Result<
     let id = scratch.file_name().unwrap_or_default().to_string_lossy();
     let output = clips.join(format!("{stem}_{label}_{id}.mp4"));
     fs::rename(rendered, &output).map_err(|e| e.to_string())?;
-    let _ = core.app.emit("studio-import", 1);
-    Ok(output.to_string_lossy().into_owned())
+    Ok(output)
+}
+
+/// Re-encodes video so the first frame can be chosen independently of keyframes. Each audio track keeps its
+/// own channel layout and gain. Reels use a single encode to avoid timestamp gaps at segment boundaries.
+pub(crate) fn precise(
+    core: &Core,
+    segments: &[(PathBuf, f64, f64)],
+    gains: &[f64],
+    destination: Option<PathBuf>,
+) -> Result<PathBuf, String> {
+    precise_with_effects(core, segments, gains, destination, &[])
+}
+
+pub(crate) fn precise_with_effects(
+    core: &Core,
+    segments: &[(PathBuf, f64, f64)],
+    gains: &[f64],
+    destination: Option<PathBuf>,
+    effects: &[(f64, f64)],
+) -> Result<PathBuf, String> {
+    let _job = core.analysis_lock.try_lock().map_err(|_| "Another export or analysis is running.")?;
+    let (first, _, _) = segments.first().ok_or("Add a clip first.")?;
+    let tracks = core.engine.track_count(first)? as usize;
+    let hdr = core.engine.video_is_hdr(first)?;
+    let (first_format, first_duration) = core.engine.probe(first)?;
+    let audio: Vec<_> = (0..tracks).filter_map(|track| {
+        let gain = gains.get(track).copied().unwrap_or(1.0).clamp(0.0, 2.0);
+        (gain > 0.0).then_some((track, gain))
+    }).collect();
+    let folder = WorkDir::create(core)?;
+    let mut args = Vec::new();
+    let mut filters = String::new();
+    let mut inputs = String::new();
+    for (index, (file, start, end)) in segments.iter().enumerate() {
+        let duration = if index == 0 { first_duration } else {
+            let (format, duration) = core.engine.probe(file)?;
+            if format != first_format || core.engine.video_is_hdr(file)? != hdr {
+                return Err("Choose clips with matching video and audio formats for a precise reel.".into());
+            }
+            duration
+        };
+        let end = if *end < 0.0 { duration } else { end.min(duration) };
+        if !start.is_finite() || !end.is_finite() || *start < 0.0 || end <= *start {
+            return Err("Choose a valid trim range.".into());
+        }
+        let length = format!("{:.6}", end - start);
+        push(&mut args, &["-ss", &start.to_string(), "-t", &length, "-i"]);
+        args.push(file.as_os_str().into());
+        let (speed, freeze) = effects.get(index).copied().unwrap_or((1.0, 0.0));
+        let output_length = (end - start) / speed + freeze;
+        let hold = if freeze > 0.0 { format!(",tpad=stop_mode=clone:stop_duration={freeze}") } else { String::new() };
+        filters.push_str(&format!("[{index}:v:0]setpts=(PTS-STARTPTS)/{speed}{hold}[v{index}];"));
+        inputs.push_str(&format!("[v{index}]"));
+        for (track, gain) in &audio {
+            let tempo = match speed { 0.25 => "atempo=0.5,atempo=0.5,", 0.5 => "atempo=0.5,", 0.75 => "atempo=0.75,", _ => "" };
+            filters.push_str(&format!("[{index}:a:{track}]asetpts=PTS-STARTPTS,{tempo}volume={gain},apad=whole_dur={output_length},atrim=duration={output_length}[a{index}_{track}];"));
+            inputs.push_str(&format!("[a{index}_{track}]"));
+        }
+    }
+    filters.push_str(&format!("{inputs}concat=n={}:v=1:a={}[video]", segments.len(), audio.len()));
+    for (track, _) in &audio { filters.push_str(&format!("[audio{track}]")); }
+    fs::write(folder.path("precise.txt"), filters).map_err(|e| e.to_string())?;
+    push(&mut args, &["-filter_complex_script", "precise.txt", "-map", "[video]", "-fps_mode", "vfr"]);
+    for (index, (track, _)) in audio.iter().enumerate() {
+        push(&mut args, &["-map", &format!("[audio{track}]"), &format!("-map_metadata:s:a:{index}"), &format!("0:s:a:{track}")]);
+    }
+    if hdr {
+        push(&mut args, &["-c:v", "libx265", "-threads:v", "4", "-x265-params", "pools=4:frame-threads=2", "-preset", "fast", "-crf", "19", "-pix_fmt", "yuv420p10le", "-tag:v", "hvc1"]);
+    } else {
+        video_encoder(&mut args);
+    }
+    push(&mut args, &["-c:a", "aac", "-b:a", "192k", "-map_chapters", "-1", "-abort_on", "empty_output_stream", "-movflags", "+faststart", "precise.mp4"]);
+    ffmpeg(core, &folder, &args)?;
+    let output = folder.path("precise.mp4");
+    if let Some(destination) = destination {
+        fs::rename(output, &destination).map_err(|e| e.to_string())?;
+        Ok(destination)
+    } else {
+        publish(core, first, "precise", &output)
+    }
+}
+
+#[tauri::command(async)]
+pub fn export_webcam(core: tauri::State<Shared>, payload: String) -> Result<String, String> {
+    let path = own_media(&core, &payload)?;
+    if core.engine.video_track_count(&path)? < 2 { return Err("This recording has no separate webcam track.".into()); }
+    let _job = core.analysis_lock.try_lock().map_err(|_| "Another export or analysis is running.")?;
+    let folder = WorkDir::create(&core)?;
+    let mut args = vec!["-i".into(), path.as_os_str().into()];
+    push(&mut args, &["-map", "0:v:1", "-c", "copy", "-map_chapters", "-1", "webcam.mp4"]);
+    ffmpeg(&core, &folder, &args)?;
+    let file = publish(&core, &path, "webcam", &folder.path("webcam.mp4"))?;
+    let _ = core.app.emit("feedback", json!({ "kind": "exported", "ok": true, "file": file }));
+    Ok(file.to_string_lossy().into_owned())
 }
 
 fn range(core: &Core, source: &Path, start: f64, end: f64) -> Result<(f64, f64), String> {

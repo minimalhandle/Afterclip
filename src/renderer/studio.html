@@ -10,6 +10,29 @@
 <main class="studio-window">
   <header><h1>Tools</h1><p id="studio-note" class="note" role="status"></p></header>
   <section class="studio-card">
+    <h2>Automatic media archiving</h2>
+    <p class="note">Move older footage to another drive or network share while keeping it in the library.</p>
+    <div class="row wrap">
+      <button id="archive-folder" class="small">Choose archive folder</button>
+      <label>Keep locally for <input id="archive-days" type="number" min="1" max="3650" value="30"> days</label>
+      <button id="archive-enable" class="small">Save settings</button>
+      <button id="archive-now" class="small" disabled>Archive now</button>
+      <button id="archive-disable" class="small" disabled>Turn off</button>
+    </div>
+    <p id="archive-path" class="note"></p>
+  </section>
+  <section class="studio-card">
+    <h2>Capture performance report</h2>
+    <p class="note">Samples five seconds of capture and times how long a temporary replay takes to save. Run again after changing settings to compare.</p>
+    <button id="measure-capture" class="small">Run capture test</button>
+    <div id="capture-reports" class="studio-list" aria-live="polite"></div>
+  </section>
+  <section class="studio-card">
+    <h2>Library backup</h2>
+    <p class="note">Copy saved media, tags, favourites and drafts to a ZIP file on another drive or network share.</p>
+    <div class="row wrap"><button id="library-backup" class="small">Back up library</button><button id="library-restore" class="small">Restore backup</button></div>
+  </section>
+  <section class="studio-card">
     <h2>Batch export</h2>
     <p id="batch-selection" class="note"></p>
     <div class="row wrap">

@@ -1,0 +1,125 @@
+# Builds a release when a version tag is pushed, and leaves it as a draft on GitHub to read over and publish.
+#
+#   1. Set the version in package.json, src-tauri/tauri.conf.json and src-tauri/Cargo.toml, and write its
+#      "## <version>" section in CHANGELOG.md. Commit to main and push.
+#   2. git tag v1.8.0 && git push origin v1.8.0
+#   3. When the run finishes, open the draft under Releases, add the one-line summary and group What's new
+#      into sections, then Publish. Existing copies only see the update once it's published, because the
+#      updater reads latest.json from the latest published release.
+#
+# Setup, once: Settings > Environments > New environment "release". Under it, add the secret
+# AFTERCLIP_UPDATER_KEY with the whole contents of %USERPROFILE%\.afterclip\updater.key, and
+# AFTERCLIP_UPDATER_KEY_PASSWORD if the key has a password. Optionally, add yourself as a required reviewer
+# so no run can use the key until you approve it. AFTERCLIP_SIGN_COMMAND (see scripts/codesign.js) turns on
+# code signing once there's a signing service the runner can reach.
+name: Release
+
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: write # create the draft release
+  id-token: write # build provenance
+  attestations: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  release:
+    name: Build and draft the release
+    runs-on: windows-latest
+    environment: release
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0 # to check the tag is on main
+
+      - name: Check the tag matches the version and is on main
+        shell: pwsh
+        run: |
+          $ver = $env:GITHUB_REF_NAME -replace '^v', ''
+          $versions = [ordered]@{
+            'package.json' = (Get-Content package.json -Raw | ConvertFrom-Json).version
+            'src-tauri/tauri.conf.json' = (Get-Content src-tauri/tauri.conf.json -Raw | ConvertFrom-Json).version
+            'src-tauri/Cargo.toml' = (Select-String -Path src-tauri/Cargo.toml -Pattern '^version\s*=\s*"(.+)"' | Select-Object -First 1).Matches[0].Groups[1].Value
+          }
+          $wrong = $versions.GetEnumerator() | Where-Object { $_.Value -ne $ver }
+          if ($wrong) { throw "Tag $env:GITHUB_REF_NAME doesn't match: " + (($wrong | ForEach-Object { "$($_.Key) has $($_.Value)" }) -join ', ') }
+          git merge-base --is-ancestor HEAD origin/main
+          if ($LASTEXITCODE -ne 0) { throw "$env:GITHUB_REF_NAME isn't on main. Push the commit to main before tagging it." }
+          "VERSION=$ver" >> $env:GITHUB_ENV
+
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      # No caches: a release is built from scratch so nothing left over from another run can end up in it.
+      - run: npm ci
+
+      - name: Build the signed installer
+        shell: pwsh
+        env:
+          UPDATER_KEY: ${{ secrets.AFTERCLIP_UPDATER_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.AFTERCLIP_UPDATER_KEY_PASSWORD }}
+          AFTERCLIP_SIGN_COMMAND: ${{ secrets.AFTERCLIP_SIGN_COMMAND }}
+        run: |
+          if (-not $env:UPDATER_KEY) { throw 'The AFTERCLIP_UPDATER_KEY secret is missing. See the top of release.yml.' }
+          $env:AFTERCLIP_SIGNING_KEY_FILE = Join-Path $env:RUNNER_TEMP 'updater.key'
+          Set-Content -LiteralPath $env:AFTERCLIP_SIGNING_KEY_FILE -Value $env:UPDATER_KEY -NoNewline -Encoding utf8NoBOM
+          try {
+            npm run release
+            if ($LASTEXITCODE -ne 0) { throw "npm run release failed ($LASTEXITCODE)" }
+          } finally {
+            Remove-Item -LiteralPath $env:AFTERCLIP_SIGNING_KEY_FILE -Force -ErrorAction SilentlyContinue
+          }
+
+      - name: Collect the release files
+        shell: pwsh
+        run: |
+          $out = New-Item -ItemType Directory -Force release
+          $nsis = 'src-tauri/target/release/bundle/nsis'
+          $installer = "Afterclip_$($env:VERSION)_x64-setup.exe"
+          Copy-Item "$nsis/$installer", "$nsis/$installer.sig", "$nsis/latest.json", 'streamdeck/dist/com.afterclip.clips.streamDeckPlugin' $out -ErrorAction Stop
+
+      - name: Record build provenance
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: |
+            release/*.exe
+            release/*.streamDeckPlugin
+
+      - name: Draft the release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SIGNED: ${{ secrets.AFTERCLIP_SIGN_COMMAND != '' }}
+        run: |
+          $ver = $env:VERSION
+          $log = (Get-Content CHANGELOG.md -Raw -Encoding utf8) -replace "`r`n", "`n"
+          $m = [regex]::Match($log, "(?ms)^## $([regex]::Escape($ver))[ \t]*\n(.*?)(?=^## |\z)")
+          if (-not $m.Success -or -not $m.Groups[1].Value.Trim()) { throw "CHANGELOG.md has no section for $ver" }
+          $smartScreen = if ($env:SIGNED -eq 'true') { '' } else { "`nThe installer isn't code-signed yet, so Windows may show a SmartScreen warning. Choose **More info**, then **Run anyway**.`n" }
+          $notes = @"
+          <!-- Before publishing: replace this with a one-line summary, and group What's new into sections and Fixes. -->
+
+          ## Install
+
+          1. Download ``Afterclip_$($ver)_x64-setup.exe`` below and run it. Close Afterclip first if it's running. Your settings and clips are kept.
+          2. For Stream Deck keys, download ``com.afterclip.clips.streamDeckPlugin`` and double-click it. With the Stream Deck app installed, Afterclip also offers to update the plugin by itself.
+
+          **Coming from 1.1.0 or later?** Afterclip offers this update by itself, or you can install it by hand. **Coming from 1.0.0?** That version has no updater, so install this one by hand.
+          $smartScreen
+          ## What's new
+
+          $($m.Groups[1].Value.Trim())
+
+          Built by [this run]($env:GITHUB_SERVER_URL/$env:GITHUB_REPOSITORY/actions/runs/$env:GITHUB_RUN_ID) from $($env:GITHUB_SHA.Substring(0, 7)).
+          "@
+          $notesFile = Join-Path $env:RUNNER_TEMP 'notes.md'
+          Set-Content -LiteralPath $notesFile -Value $notes -Encoding utf8NoBOM
+          gh release create $env:GITHUB_REF_NAME --draft --verify-tag --title "Afterclip $ver" --notes-file $notesFile (Get-ChildItem release).FullName
+          if ($LASTEXITCODE -ne 0) { throw "Couldn't create the draft release. If one already exists for $env:GITHUB_REF_NAME, delete it and re-run this job." }

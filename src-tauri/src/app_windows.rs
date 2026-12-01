@@ -256,6 +256,9 @@ pub(crate) fn on_panel_blur(core: &Shared) {
 }
 
 pub(crate) fn strip_verbatim(path: PathBuf) -> PathBuf {
+    if let Some(unc) = path.to_str().and_then(|p| p.strip_prefix(r"\\?\UNC\")) {
+        return PathBuf::from(format!(r"\\{unc}"));
+    }
     match path.to_str().and_then(|p| p.strip_prefix(r"\\?\")) {
         Some(plain) => PathBuf::from(plain),
         None => path,
@@ -291,7 +294,7 @@ pub(crate) fn tray_menu(app: &AppHandle, settings: &Settings) -> tauri::Result<t
         .text("clip", "Clip whole buffer")
         .text("record", "Start / stop recording");
     if !settings.capture_card_device.is_empty() {
-        menu = menu.text("card", if settings.capture_card { "Record this PC instead" } else { "Record the capture card" });
+        menu = menu.text("card", if settings.records_card() { "Record this PC instead" } else { "Record the capture card" });
     }
     menu.separator().text("quit", "Quit").build()
 }

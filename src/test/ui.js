@@ -15,7 +15,7 @@ const PANEL_URL = /tauri\.localhost\/(index\.html)?$/;
 process.env.AFTERCLIP_DEBUG_PORT = String(PORT);
 const UPDATE_PORT = 9444;
 process.env.AFTERCLIP_UPDATE_URL = `http://127.0.0.1:${UPDATE_PORT}/latest.json`;
-const shots = process.argv[2];
+const shots = process.argv.slice(2).find((arg) => !arg.startsWith('--'));
 
 function windowInfo(pid) {
   const script = `Add-Type -AssemblyName System.Drawing;
@@ -82,13 +82,267 @@ const lengthOf = (file) => {
   return m ? Number(m[1]) * 3600 + Number(m[2]) * 60 + Number(m[3]) : 0;
 };
 
+async function checkEditing(panel, output, api) {
+  const folder = path.join(output, 'Clips');
+  fs.mkdirSync(folder, { recursive: true });
+  const clip = path.join(folder, 'Original highlight.mp4');
+  const draftsFile = path.join(path.dirname(output), 'edit-drafts.json');
+  execFileSync(ffmpeg, ['-hide_banner', '-loglevel', 'error', '-f', 'lavfi', '-i', 'color=red:s=320x180:r=30:d=6',
+    '-f', 'lavfi', '-i', 'sine=440:d=6', '-f', 'lavfi', '-i', 'sine=880:d=6', '-map', '0:v', '-map', '1:a', '-map', '2:a',
+    '-vf', "drawbox=c=blue:t=fill:enable='eq(n,42)'", '-c:v', 'libx264', '-g', '120', '-sc_threshold', '0', '-c:a', 'aac', clip], { windowsHide: true });
+
+  const open = (action, payload) => panel.eval(`window.afterclip.invoke(${JSON.stringify(action)}, ${JSON.stringify(payload)})`);
+  const colorAtStart = (file) => execFileSync(ffmpeg, ['-hide_banner', '-loglevel', 'error', '-i', file, '-vf', 'scale=1:1,format=rgb24', '-frames:v', '1', '-f', 'rawvideo', '-'], { windowsHide: true });
+  await open('open-share', { file: clip, game: 'Test' });
+  const share = await Page.open(/share\.html/);
+  try {
+    await waitFor(() => share.eval("!$('share-tools').hidden && video.readyState >= 2"), 15000, 'the clip to load in Edit and share');
+    await share.eval(`$('share-precise').click(); moveHandle('start', 1.4); moveHandle('end', 3.2);
+      setLayout({ crop: 0.7, pins: [[0.2, 0.2, 0.3, 0.3]] }); setBlurRegion([0.1, 0.1, 0.2, 0.2]);
+      $('redact-audio').value = 'bleep'; $('redact-from').value = '1.5'; $('redact-to').value = '2.5'; $('share-save-draft').click();`);
+    await waitFor(() => share.eval("$('share-note').textContent.startsWith('Draft saved')"), 10000, 'the clip draft to save');
+    check('the share draft is written to disk', JSON.parse(fs.readFileSync(draftsFile, 'utf8')).shares[clip].edit.start === 1.4);
+    await share.eval('loadClip()');
+    await share.eval("$('share-load-draft').click()");
+    await waitFor(() => share.eval("$('share-note').textContent === 'Draft loaded.'"), 10000, 'the clip draft to load');
+    check('the share draft restores trim, crop, pins and privacy edits', await share.eval(`preciseTrim() && start === 1.4 && end === 3.2
+      && activeLayout.crop === 0.7 && activeLayout.pins.length === 1 && blurRegion[0] === 0.1
+      && $('redact-audio').value === 'bleep' && $('redact-from').value === '1.5' && $('redact-to').value === '2.5'`));
+    await share.eval("$('share-trim').click()");
+    await waitFor(() => share.eval("$('share-note').textContent.startsWith('Saved ')"), 15000, 'the precise clip');
+    const precise = path.join(folder, fs.readdirSync(folder).find((name) => name.includes('_precise_')));
+    const [red, , blue] = colorAtStart(precise);
+    check('precise trim starts after the cut even between keyframes', blue > 200 && red < 35);
+    check('precise trim keeps the chosen duration and both audio tracks', Math.abs(lengthOf(precise) - 1.8) < 0.06 && audioTracks(precise) === 2);
+  } finally { share.close(); }
+
+  const second = path.join(folder, 'Second highlight.mp4');
+  fs.linkSync(clip, second);
+  await open('open-editor', [clip, second]);
+  const editor = await Page.open(/editor\.html/);
+  try {
+    await waitFor(() => editor.eval("segments.length === 2 && gains.length === 2"), 15000, 'the clips and audio tracks in the editor');
+    await editor.eval(`$('precise').click(); move(1, 0); select(segments[0].id); setTrim('start', 1.4); setTrim('end', 2.4);
+      select(segments[1].id); setTrim('start', 2.2); setTrim('end', 3.2); gains[0] = 0.5; $('save-draft').click();`);
+    await waitFor(() => editor.eval("$('message').textContent === 'Timeline draft saved.'"), 10000, 'the timeline draft to save');
+    check('the timeline draft is written to disk', JSON.parse(fs.readFileSync(draftsFile, 'utf8')).timeline.segments.length === 2);
+    await editor.eval("segments = []; currentId = null; gains = []; $('precise').checked = false; video.removeAttribute('src'); video.load(); renderSegments()");
+    await editor.eval("$('load-draft').click()");
+    await waitFor(() => editor.eval("$('message').textContent === 'Timeline draft loaded.'"), 10000, 'the timeline draft to load');
+    check('the timeline draft restores order, trim, gain and export mode', await editor.eval(`segments[0].name === 'Second highlight.mp4'
+      && segments[0].start === 1.4 && segments[1].end === 3.2 && gains[0] === 0.5 && $('precise').checked`));
+    const before = new Set(fs.readdirSync(folder));
+    await editor.eval("$('export').click()");
+    await waitFor(() => editor.eval("$('message').textContent.startsWith('Saved ')"), 20000, 'the precise reel');
+    const reel = path.join(folder, fs.readdirSync(folder).find((name) => !before.has(name)));
+    check('the precise reel joins both ranges and preserves their audio tracks', Math.abs(lengthOf(reel) - 2) < 0.07 && audioTracks(reel) === 2);
+  } finally { editor.close(); }
+
+  for (let i = 0; i < 45; i++) fs.linkSync(clip, path.join(folder, `Other clip ${i}.mp4`));
+  await panel.eval('setLibrary(true)');
+  await waitFor(() => panel.eval("document.querySelectorAll('#media .item').length === 40 && !$('library-next').disabled"), 10000, 'the first library page');
+  await panel.eval("$('library-next').click()");
+  await waitFor(() => panel.eval("$('library-range').textContent.startsWith('41–')"), 10000, 'the second library page');
+  await panel.eval("$('library-search').value = 'Original highlight'; $('library-search').dispatchEvent(new Event('input'))");
+  await waitFor(() => panel.eval("document.querySelectorAll('#media .item').length === 2 && $('library-page').hidden"), 10000, 'the filtered library');
+  check('library search reaches clips across pages', await panel.eval("[...document.querySelectorAll('#media .item-title')].some(e => e.textContent === 'Original highlight')"));
+
+  const hdr = path.join(folder, 'HDR fixture.mp4');
+  execFileSync(ffmpeg, ['-hide_banner', '-loglevel', 'error', '-f', 'lavfi', '-i', 'testsrc2=s=320x180:r=30:d=2',
+    '-c:v', 'libx265', '-x265-params', 'pools=2:log-level=error', '-pix_fmt', 'yuv420p10le',
+    '-color_primaries', 'bt2020', '-colorspace', 'bt2020nc', '-color_trc', 'smpte2084', hdr], { windowsHide: true });
+  const hdrCut = await open('export-edit', { segments: [{ file: hdr, start: 0.4, end: 1.4 }], precise: true });
+  const hdrInfo = spawnSync(ffmpeg, ['-hide_banner', '-i', hdrCut], { encoding: 'utf8', windowsHide: true }).stderr;
+  check('precise trims preserve 10-bit HDR signalling', /Video: hevc.*yuv420p10le.*smpte2084/.test(hdrInfo));
+
+  const settings = (await open('state')).settings;
+  await open('save-settings', { ...settings, extendOnDoublePress: true });
+  const first = await api.clip(1);
+  await sleep(1200);
+  const extension = await api.clip(1);
+  check('a quick second press replaces footage it fully covers', !fs.existsSync(first.file) && fs.existsSync(extension.file));
+  const beforeRestart = (await api.status()).bufferingSince;
+  await open('save-settings', { ...settings, extendOnDoublePress: true, bufferSeconds: 5 });
+  await waitFor(async () => {
+    const status = await api.status();
+    return status.buffering && status.bufferingSince !== beforeRestart;
+  }, 20000, 'the five-second buffer');
+  await sleep(6000);
+  const earlier = await api.clip(5);
+  await sleep(2000);
+  const later = await api.clip(5);
+  check('a quick second press keeps both clips when the buffer has rolled over', fs.existsSync(earlier.file) && fs.existsSync(later.file));
+}
+
+async function checkNewFeatures(panel, session) {
+  const { api, output, home } = session;
+  await waitFor(() => panel.eval('!!settings'), 5000, 'panel settings');
+  await panel.eval("api.invoke('show-replay')");
+  const replay = await Page.open(/replay\.html/);
+  try {
+    await waitFor(() => replay.eval("document.querySelector('video').readyState >= 2"), 10000, 'instant replay playback');
+    check('instant replay plays a temporary video', fs.readdirSync(path.join(output, 'Clips')).length === 0);
+    await panel.eval("api.invoke('show-replay')");
+  } finally { replay.close(); }
+
+  const started = await api.toggleRecord();
+  check('starts recording with independent encoders', started.recording === true, JSON.stringify(started));
+  await waitFor(() => panel.eval("!$('record-pause').hidden"), 10000, 'recording pause button');
+  await sleep(1200);
+  await panel.eval("api.invoke('pause-recording')");
+  await waitFor(() => panel.eval("$('record-pause').textContent === 'Resume'"), 5000, 'recording pause');
+  await sleep(1500);
+  const replayClip = await api.clip(2);
+  check('the replay buffer still saves during a recording pause', fs.existsSync(replayClip.file));
+  await panel.eval("api.invoke('pause-recording')");
+  await sleep(1500);
+  await api.toggleRecord();
+  await waitFor(async () => !(await api.status()).recording, 10000, 'recording to stop');
+  const recordings = path.join(output, 'Recordings');
+  const recording = path.join(recordings, fs.readdirSync(recordings).find((name) => name.endsWith('.mp4')));
+  const count = await panel.eval(`api.invoke('share-video-tracks', ${JSON.stringify(recording)})`);
+  check('the finished recording has gameplay and webcam video tracks', count === 2, String(count));
+  const webcam = await panel.eval(`api.invoke('export-webcam', ${JSON.stringify(recording)})`);
+  check('the synchronized webcam track exports to its own file', fs.existsSync(webcam));
+  const colors = [recording, webcam].map((file) => [...execFileSync(ffmpeg, ['-hide_banner', '-loglevel', 'error', '-ss', '0.25', '-i', file,
+    '-vf', 'crop=2:2:(iw-2)/2:(ih-2)/2', '-frames:v', '1', '-f', 'rawvideo', '-pix_fmt', 'rgb24', '-'], { windowsHide: true }).subarray(0, 3)]);
+  check('the first track is clean gameplay and the second contains the webcam image', colors[0][1] > colors[0][0] * 2 && colors[1][0] > colors[1][1] * 2, JSON.stringify(colors));
+  const recordingDuration = lengthOf(recording);
+  check('the recording omits the paused interval', recordingDuration > 1.8 && recordingDuration < 4.5, String(recordingDuration));
+
+  const edit = { segments: [{ file: replayClip.file, start: 0, end: 1, speed: 0.5, freeze: 1 }], gains: [] };
+  await panel.eval(`api.invoke('save-timeline-draft', ${JSON.stringify(edit)})`);
+  const edited = await panel.eval(`api.invoke('export-edit', ${JSON.stringify(edit)})`);
+  check('slow motion and freeze frame extend the selected segment', Math.abs(lengthOf(edited) - 3) < 0.2, String(lengthOf(edited)));
+
+  const shots = path.join(output, 'Screenshots');
+  fs.mkdirSync(shots, { recursive: true });
+  const screenshot = path.join(shots, 'Screenshot_2026-01-01_12-00-00.png');
+  powershell(`Add-Type -AssemblyName System.Drawing; $b = New-Object Drawing.Bitmap(800, 200); $g = [Drawing.Graphics]::FromImage($b); $g.Clear([Drawing.Color]::White); $font = New-Object Drawing.Font('Arial', 44); $g.DrawString('SCOREBOARD GOLD', $font, [Drawing.Brushes]::Black, 15, 15); $b.Save('${screenshot.replaceAll("'", "''")}', [Drawing.Imaging.ImageFormat]::Png); $g.Dispose(); $b.Dispose()`);
+  await panel.eval("setLibrary(true); document.querySelector('[data-kind=screenshot]').click(); $('library-search').value = 'scoreboard gold'; $('library-search').oninput()");
+  await waitFor(() => panel.eval(`media.some((item) => item.file === ${JSON.stringify(screenshot)})`), 60000, 'OCR match');
+  check('finds text inside a screenshot by searching the library', true);
+
+  await panel.eval(`api.invoke('set-favourite', { file: ${JSON.stringify(replayClip.file)}, on: true })`);
+  const backup = path.join(home, 'backup.zip');
+  const backedUp = await panel.eval(`api.invoke('backup-library', ${JSON.stringify(backup)})`);
+  const draft = path.join(home, 'edit-drafts.json');
+  fs.renameSync(draft, `${draft}.test-original`);
+  if (fs.existsSync(`${draft}.bak`)) fs.renameSync(`${draft}.bak`, `${draft}.bak.test-original`);
+  const restoreRoot = path.join(home, 'restored');
+  const before = (await api.status()).bufferingSince;
+  await panel.eval(`api.invoke('state').then((state) => api.invoke('save-settings', { ...state.settings, outputDir: ${JSON.stringify(restoreRoot)} }))`);
+  await waitFor(async () => { const status = await api.status(); return status.buffering && status.bufferingSince !== before; }, 15000, 'restored library save location');
+  const restored = await panel.eval(`api.invoke('restore-library', ${JSON.stringify(backup)})`);
+  const restoredDraft = await panel.eval("api.invoke('load-timeline-draft')");
+  const restoredMedia = await panel.eval("api.invoke('media-page', { kind: 'clip' })");
+  check('restores media, favourites and draft paths into another library', restored === backedUp &&
+    restoredDraft?.segments[0].file.startsWith(restoreRoot) && restoredDraft.segments[0].speed === 0.5 &&
+    restoredMedia.items.some((item) => item.favourite), JSON.stringify({ backedUp, restored, restoredDraft }));
+  const conflict = await panel.eval(`api.invoke('restore-library', ${JSON.stringify(backup)}).then(() => '', (error) => error.message)`);
+  check('restore preserves existing files when a destination conflicts', /already exists/.test(conflict) && fs.existsSync(restoredDraft.segments[0].file));
+
+  const choices = await panel.eval("api.invoke('capture-targets')");
+  const monitor = choices.monitors.find((item) => item.id !== 'DUMMY');
+  check('manual capture lists monitors and windows', !!monitor && choices.windows.length > 0);
+  const target = { ...monitor, kind: 'monitor', region: [0, 0, 320, 180] };
+  const applyTarget = async (target) => {
+    const before = (await api.status()).bufferingSince;
+    await panel.eval(`api.invoke('state').then((state) => api.invoke('save-settings', { ...state.settings, testPattern: false, cameraEnabled: false, isolatedWebcam: false, manualTarget: ${JSON.stringify(target)} }))`);
+    await waitFor(async () => {
+      const status = await api.status();
+      return status.capture.mode === 'manual' && status.buffering && status.bufferingSince !== before;
+    }, 20000, `pinned ${target.region ? 'region' : target.kind}`);
+  };
+  await applyTarget(target);
+  check('a pinned monitor region starts and stays selected with the panel in focus', true);
+  await applyTarget({ ...target, region: null });
+  check('pins capture to a whole monitor', true);
+  await api.call('/test/open/editor', 'POST');
+  const window = await waitFor(() => panel.eval("api.invoke('capture-targets').then((choices) => choices.windows.find((item) => item.name.includes('Afterclip Editor')))"), 15000, 'the isolated editor to appear in the capture list');
+  await applyTarget({ ...window, kind: 'window', region: null });
+  check('pins capture to a specific window', true);
+}
+
+async function checkPerformance(panel, session) {
+  const { api, output } = session;
+  await waitFor(() => panel.eval('!!settings'), 5000, 'panel settings');
+  const directSaves = () => panel.eval("api.invoke('stats').then((stats) => stats.directReplaySaves)");
+  const before = await directSaves();
+  const clip = await api.clip(2);
+  check('exports a short replay directly from its retained packets', await directSaves() === before + 1 && lengthOf(clip.file) >= 1.7 && lengthOf(clip.file) < 3.2, JSON.stringify(clip));
+  const audio = audioTracks(clip.file);
+  check('direct export preserves all recorded audio tracks', audio === 2, String(audio));
+  await panel.eval("api.invoke('open-studio')");
+  const studio = await Page.open(/studio\.html/);
+  try {
+    await waitFor(() => studio.eval("typeof $ === 'function' && typeof $('measure-capture').onclick === 'function'"), 5000, 'the Tools controls');
+    await studio.eval("$('measure-capture').click()");
+    await waitFor(() => studio.eval("$('capture-reports').querySelector('table') !== null"), 12000, 'capture performance table');
+    const report = await studio.eval("$('capture-reports').textContent");
+    check('performance report samples capture and times a temporary replay', report.includes('Capture CPU') && /Replay saved in\d+ ms/.test(report) && await directSaves() === before + 2, report);
+  } finally { studio.close(); }
+
+  await api.toggleRecord();
+  await waitFor(async () => (await api.status()).recording, 8000, 'performance recording');
+  await sleep(2100);
+  await api.toggleRecord();
+  await waitFor(async () => !(await api.status()).recording, 8000, 'performance recording to finish');
+  const recordings = path.join(output, 'Recordings');
+  const recording = path.join(recordings, fs.readdirSync(recordings).find((name) => name.endsWith('.mp4')));
+  const webcam = await panel.eval(`api.invoke('export-webcam', ${JSON.stringify(recording)})`);
+  const fpsOf = (file) => Number(/([\d.]+) fps/.exec(spawnSync(ffmpeg, ['-hide_banner', '-i', file], { encoding: 'utf8', windowsHide: true }).stderr)?.[1]);
+  const tbrOf = (file) => Number(/([\d.]+) tbr/.exec(spawnSync(ffmpeg, ['-hide_banner', '-i', file], { encoding: 'utf8', windowsHide: true }).stderr)?.[1]);
+  check('webcam encoding stays at 30 FPS when gameplay is 120 FPS', tbrOf(webcam) === 30 && fpsOf(recording) >= 118, JSON.stringify({ gameplay: fpsOf(recording), webcam: tbrOf(webcam) }));
+
+  const search = (name) => panel.eval(`api.invoke('media-page', { kind: 'clip', search: ${JSON.stringify(name)} }).then((page) => page.items)`);
+  await search('');
+  const renamed = path.join(output, 'Clips', 'Archive test.mp4');
+  fs.renameSync(clip.file, renamed);
+  await waitFor(async () => (await search('Archive test')).some((item) => item.file === renamed), 5000, 'catalogue to observe an external rename');
+  check('library updates after a file changes outside Afterclip', true);
+  const earlier = new Date(Date.now() - 2 * 86400000);
+  fs.utimesSync(renamed, earlier, earlier);
+  await waitFor(async () => (await search('Archive test'))[0]?.mtime < Date.now() - 86400000, 5000, 'catalogue to observe timestamp change');
+  await panel.eval(`api.invoke('set-favourite', { file: ${JSON.stringify(renamed)}, on: true })`);
+
+  const archive = fs.mkdtempSync(path.join(os.tmpdir(), 'afterclip-archive-test-'));
+  const archiveRoot = path.join(archive, 'Afterclip Archive');
+  const offline = path.join(archive, 'archive-offline');
+  try {
+    await panel.eval(`api.invoke('configure-media-archive', { folder: ${JSON.stringify(archive)}, days: 1 })`);
+    check('moves eligible media to the archive', await panel.eval("api.invoke('run-media-archive')") === 1 && !fs.existsSync(renamed));
+    const [archived] = await search('Archive test');
+    check('archived media remains searchable and preserves favourites', archived.archived && archived.available && archived.favourite && fs.existsSync(archived.file));
+    fs.renameSync(archiveRoot, offline);
+    await panel.eval("api.invoke('run-media-archive')");
+    check('the archive item stays searchable while its destination is offline', (await search('Archive test'))[0]?.available === false);
+    fs.renameSync(offline, archiveRoot);
+    const back = await panel.eval(`api.invoke('bring-media-back', ${JSON.stringify(archived.file)})`);
+    check('brings an archived item back without immediately re-archiving it', back === renamed && fs.existsSync(back) && await panel.eval("api.invoke('run-media-archive')") === 0);
+  } finally {
+    await panel.eval("api.invoke('configure-media-archive', { folder: null, days: 0 })").catch(() => undefined);
+    fs.rmSync(archive, { recursive: true, force: true });
+  }
+}
+
 async function main() {
   if (shots) fs.mkdirSync(shots, { recursive: true });
+  const editingOnly = process.argv.includes('--editing-only');
+  const captureSourceOnly = process.argv.includes('--capture-source-only');
+  const newFeaturesOnly = process.argv.includes('--new-features-only');
+  const performanceOnly = process.argv.includes('--performance-only');
   const session = await startApp({
     // An older seen version, as after an update, so the patch notes show.
     seenVersion: '1.0.0',
     bufferSeconds: 40, width: 1280, height: 720, fps: 30, bitrateKbps: 6000, testPattern: true, micHotkey: '', markerHotkey: '',
-    audioSources: [{ kind: 'output', device: 'default', label: 'Desktop audio', mix: true, ownTrack: false, muteWithKey: true }],
+    ...(captureSourceOnly ? { captureCardDevice: 'Test card:fixture', toastEnabled: false, beepEnabled: false } : {}),
+    ...(newFeaturesOnly ? { encoder: 'x264', width: 640, height: 360, resolution: 'custom', frameRate: 'custom',
+      cameraDevice: 'test', cameraEnabled: true, isolatedWebcam: true, pauseableRecording: true, toastEnabled: false, beepEnabled: false } : {}),
+    ...(performanceOnly ? { encoder: 'x264', width: 640, height: 360, fps: 120, resolution: 'custom', frameRate: 'custom',
+      cameraDevice: 'test', cameraEnabled: true, isolatedWebcam: true, toastEnabled: false, beepEnabled: false } : {}),
+    gameAudio: !editingOnly,
+    audioSources: editingOnly ? [] : [{ kind: 'output', device: 'default', label: 'Desktop audio', mix: true, ownTrack: performanceOnly, muteWithKey: true }],
   });
   const { app, api, output } = session;
   let panel;
@@ -110,6 +364,103 @@ async function main() {
     check('panel is docked flush into the taskbar corner', edge.x + edge.w === area.r && edge.y + edge.h === area.b, `panel ends ${edge.x + edge.w},${edge.y + edge.h}, work area ends ${area.r},${area.b}, size ${edge.w}x${edge.h}`);
 
     panel = await Page.open(PANEL_URL);
+    if (performanceOnly) {
+      await checkPerformance(panel, session);
+      panel.close();
+      panel = null;
+      await session.stop();
+      finish();
+      return;
+    }
+    if (newFeaturesOnly) {
+      await checkNewFeatures(panel, session);
+      panel.close();
+      panel = null;
+      await session.stop();
+      finish();
+      return;
+    }
+    if (captureSourceOnly) {
+      await waitFor(() => panel.eval('!!settings'), 5000, 'capture settings');
+      const button = "$('switch-capture-source')";
+      const labelIs = (label) => panel.eval(`!$('capture-source').hidden && !${button}.disabled && ${button}.textContent === ${JSON.stringify(label)}`);
+      const setEnabled = (enabled) => panel.eval(`$('captureCard').checked = ${enabled}; $('captureCard').onchange(); saveNow()`);
+      const savedSettings = () => panel.eval("api.invoke('state').then((state) => state.settings)");
+      const clips = () => fs.existsSync(path.join(output, 'Clips')) ? fs.readdirSync(path.join(output, 'Clips')).filter((name) => name.endsWith('.mp4')) : [];
+      check('source switch is hidden with a saved device and capture card recording off', await panel.eval("$('capture-source').hidden"));
+      await setEnabled(true);
+      await waitFor(() => labelIs('Record this PC instead'), 5000, 'switch to this PC');
+      await panel.eval("$('cardResolution').value = '1440'; $('cardFps').value = '120'; $('cardHdr').checked = true; $('cardAudioOwnTrack').checked = true; settings.cardAudioVolume = 1.25; $('capture-preset-name').value = 'Console preset'; $('capture-preset-save').click(); saveNow()");
+      check('the named capture preset is persisted', (await savedSettings()).capturePresets.some((preset) => preset.name === 'Console preset' && preset.cardFps === 120));
+      await panel.eval("$('cardResolution').value = '720'; $('cardFps').value = '30'; $('cardHdr').checked = false; $('cardAudioOwnTrack').checked = false; settings.cardAudioVolume = 0.75; saveNow()");
+      await panel.eval("$('capture-preset-load').click(); saveNow()");
+      const restored = await savedSettings();
+      check('applying a preset restores card video and audio settings', restored.cardResolution === '1440' && restored.cardFps === 120 && restored.cardHdr && restored.cardAudioOwnTrack && restored.cardAudioVolume === 1.25);
+      await panel.eval(`$('switch-replay').value = '30'; ${button}.onclick()`);
+      check('switching to this PC keeps the setting on and offers the way back', await labelIs('Record the capture card') && await panel.eval("$('captureCard').checked && settings.recordThisPc"));
+      check('switching to this PC saves the selected 30-second replay', clips().length === 1);
+      await panel.eval('saveNow()');
+      check('saving other settings keeps the PC selected', await labelIs('Record the capture card'));
+      await panel.eval(`$('switch-replay').value = '0'; ${button}.onclick()`);
+      check('the button switches back to the card', await labelIs('Record this PC instead'));
+      check('switching back saves the whole replay as a second clip', clips().length === 2);
+      const external = await api.call('/card/toggle', 'POST');
+      check('the Stream Deck command switches the same source', external.ok && (await external.json()).cardOn === false);
+      await waitFor(() => labelIs('Record the capture card'), 5000, 'the source button to follow the external switch');
+      await setEnabled(false);
+      await waitFor(() => panel.eval("$('capture-source').hidden"), 5000, 'source switch to hide');
+      check('turning off the setting hides the switch', true);
+      await setEnabled(true);
+      await waitFor(() => labelIs('Record this PC instead'), 5000, 'capture card to be selected again');
+      check('turning the setting back on selects the card', true);
+      await api.toggleRecord();
+      await waitFor(() => panel.eval(`${button}.disabled && status.recording`), 5000, 'the source switch to be disabled while recording');
+      check('the switch is disabled during a full recording', true);
+      await sleep(1300);
+      await panel.eval("api.invoke('add-marker')");
+      await sleep(1800);
+      await panel.eval("api.invoke('add-marker')");
+      await sleep(1300);
+      await api.toggleRecord();
+      await waitFor(async () => !(await api.status()).recording, 10000, 'recording to stop');
+      const recordings = path.join(output, 'Recordings');
+      const recording = await waitFor(() => fs.readdirSync(recordings).find((name) => name.endsWith('.mp4')), 10000, 'saved marked recording');
+      const recordingFile = path.join(recordings, recording);
+      const marks = await panel.eval(`api.invoke('recording-markers', ${JSON.stringify(recordingFile)})`);
+      const first = marks.find((mark) => mark.title === 'Marker 1');
+      const second = marks.find((mark) => mark.title === 'Marker 2');
+      check('reads both embedded recording markers without the muxer placeholders', marks.length === 2 && first?.time > 0.5 && second?.time > first.time + 0.5, JSON.stringify(marks));
+      await panel.eval("api.invoke('save-share-recipe', { name: 'Highlight test', action: 'compress', tracks: [0], even: false, maxMb: 3 })");
+      await panel.eval(`api.invoke('open-share', { file: ${JSON.stringify(recordingFile)}, game: 'Test' })`);
+      const share = await Page.open(/share\.html/);
+      try {
+        await waitFor(() => share.eval("!$('share-tools').hidden && !$('show-highlights').hidden"), 10000, 'recording highlight controls');
+        await share.eval("$('show-highlights').click()");
+        await waitFor(() => share.eval("$('highlight-markers').querySelectorAll('input').length >= 2"), 10000, 'embedded recording markers');
+        await share.eval(`$('highlight-before').value = '0.5'; $('highlight-after').value = '0.5'; $('highlight-recipe').value = 'Highlight test';
+          [...$('highlight-markers').querySelectorAll('input')].forEach((box) => box.click()); $('highlight-export').click()`);
+        await waitFor(() => share.eval('!busy'), 30000, 'highlight exports');
+        const summary = await share.eval("$('share-note').textContent");
+        const details = await share.eval("[...$('highlight-markers').querySelectorAll('.note')].map((item) => item.textContent)");
+        check('exports both recording markers and runs the recipe for each', summary.startsWith('Saved 2 of 2 highlights') && clips().filter((name) => /Marker [12]_3MB\.mp4$/.test(name)).length === 2,
+          `${summary} ${details.join(' | ')}`);
+      } finally {
+        share.close();
+      }
+      panel.close();
+      panel = null;
+      await session.stop();
+      finish();
+      return;
+    }
+    if (editingOnly) {
+      await checkEditing(panel, output, api);
+      panel.close();
+      panel = null;
+      await session.stop();
+      finish();
+      return;
+    }
     const studioSmoke = process.argv.includes('--studio-only');
     if (studioSmoke || process.argv.includes('--share-only')) {
       const clip = path.join(output, 'Clips', 'Share smoke.mp4');
@@ -317,6 +668,7 @@ async function main() {
     await waitFor(() => panel.eval("[...document.querySelectorAll('#media .thumb img[src]')].every((i) => i.complete && i.naturalWidth > 0)"), 8000, 'the thumbnails to load').catch(() => undefined);
     check('the thumbnails are drawn', await panel.eval("[...document.querySelectorAll('#media .thumb img[src]')].every((i) => i.complete && i.naturalWidth === 320)"));
     await panel.eval("document.getElementById('view-all').click()");
+    await waitFor(() => panel.eval("document.querySelectorAll('#media .item').length >= 6"), 5000, 'the library to load');
     const library = await panel.eval("({ items: document.querySelectorAll('#media .item').length, grid: getComputedStyle(document.getElementById('media')).display, ring: getComputedStyle(document.getElementById('capture-card')).display, editor: !document.getElementById('open-editor').hidden })");
     check('View all opens every clip in a grid, with the editor link', library.items === 6 && library.grid === 'grid' && library.ring === 'none' && library.editor, JSON.stringify(library));
     await panel.shot('2b-library');
@@ -374,9 +726,11 @@ async function main() {
     const sessionText = await panel.eval("document.getElementById('session-text').textContent");
     check('a game session that saved clips leaves a card', /: 1 clip$/.test(sessionText), sessionText);
     await panel.eval("document.getElementById('session-review').click()");
+    await waitFor(() => panel.eval("!$('session-filter').hidden && document.querySelectorAll('#media .item').length === 1"), 5000, 'the session results');
     const reviewed = await panel.eval("document.querySelectorAll('#media .item').length");
     check('Review shows only that session\'s clips', reviewed === 1 && !(await panel.eval("document.getElementById('session-filter').hidden")), String(reviewed));
     await panel.eval("document.getElementById('session-filter').click()");
+    await waitFor(() => panel.eval("document.querySelectorAll('#media .item').length > 1"), 5000, 'unfiltered session results');
     check('clearing the session filter shows every clip', (await panel.eval("document.querySelectorAll('#media .item').length")) > 1);
     await panel.eval("document.getElementById('library-back').click(); document.getElementById('session-dismiss').click()");
     await sleep(300);
@@ -519,6 +873,7 @@ foreach ($i in 1..10) { [void][N.M]::SetCursorPos(${from.x} + (250 - ${from.x}) 
     await waitFor(() => panel.eval("document.querySelectorAll('#media .star.on').length === 1"), 5000, 'favourite star');
     check('a clip can be starred', true);
     await panel.eval("document.getElementById('library-favourites').click()");
+    await waitFor(() => panel.eval("document.querySelectorAll('#media .item').length === 1"), 5000, 'the favourites filter');
     check('the favourites filter shows only starred clips', (await panel.eval("document.querySelectorAll('#media .item').length")) === 1);
     await panel.eval(`(() => { document.querySelector('#media .more').click(); [...document.querySelectorAll('.menu button')].find((b) => b.textContent === 'Rename').click(); })()`);
     await waitFor(() => panel.eval("!!document.querySelector('.rename-field')"), 3000, 'rename field');
@@ -528,16 +883,18 @@ foreach ($i in 1..10) { [void][N.M]::SetCursorPos(${from.x} + (250 - ${from.x}) 
     check('a renamed clip stays a favourite', (await panel.eval("document.querySelectorAll('#media .star.on').length")) === 1);
     check('a renamed clip remembers its game', /Desktop/.test(await panel.eval("document.querySelector('#media .item-sub').textContent")));
     await panel.eval("document.getElementById('library-favourites').click()");
-    const search = (text) => panel.eval(`(() => { const s = document.getElementById('library-search'); s.value = ${JSON.stringify(text)}; s.dispatchEvent(new Event('input')); return document.querySelectorAll('#media .item').length; })()`);
-    check('search finds a clip by name', (await search('best mom')) === 1);
-    check('search says when nothing matches', (await search('zzzz')) === 0 && !(await panel.eval("document.getElementById('empty').hidden")));
+    const search = (text) => panel.eval(`$('library-search').value = ${JSON.stringify(text)}; loadMedia(0)`);
+    await search('best mom');
+    check('search finds a clip by name', (await items()).length === 1);
+    await search('zzzz');
+    check('search says when nothing matches', !(await items()).length && !(await panel.eval("document.getElementById('empty').hidden")));
     await search('');
     const gameChoices = await panel.eval("[...document.getElementById('library-game').options].map((o) => o.value)");
     check('the game filter lists games with clips', gameChoices.includes('') && gameChoices.includes('Desktop'), gameChoices.join());
-    await panel.eval(`(() => { const s = document.getElementById('library-sort'); s.value = 'largest'; s.dispatchEvent(new Event('change')); })()`);
+    await panel.eval("$('library-sort').value = 'largest'; loadMedia(0)");
     const bySize = await panel.eval("[...document.querySelectorAll('#media .item-sub')].map((t) => parseInt(t.textContent.split('·').pop()))");
     check('sorting by largest orders by size', bySize.every((v, i) => i === 0 || v <= bySize[i - 1]), bySize.join());
-    await panel.eval(`(() => { const s = document.getElementById('library-sort'); s.value = 'newest'; s.dispatchEvent(new Event('change')); })()`);
+    await panel.eval("$('library-sort').value = 'newest'; loadMedia(0)");
 
     // A share-ready copy, reported when it's done.
     const shareFile = await panel.eval("window.afterclip.invoke('state').then((s) => s.media.find((m) => m.size > 1000000).file)");
@@ -950,11 +1307,14 @@ foreach ($i in 1..10) { [void][N.M]::SetCursorPos(${from.x} + (250 - ${from.x}) 
     check('tags show on the clip, tidied', true);
     check('tags are kept with the library', JSON.stringify(JSON.parse(fs.readFileSync(path.join(session.home, 'userData', 'library.json'), 'utf8')).tags[path.basename(inFolder.file)]) === '["Funny","clutch"]');
     await panel.eval("document.getElementById('view-all').click()");
+    await waitFor(() => panel.eval("Array.from($('library-tag').options).some(option => option.value === 'clutch')"), 5000, 'the tag options');
     check('the tag filter lists the tags', (await panel.eval("[...document.getElementById('library-tag').options].map((o) => o.value).join()")) === ',clutch,Funny');
     await choose('library-tag', 'clutch');
+    await waitFor(() => panel.eval("document.querySelectorAll('#media .item').length === 1"), 5000, 'the filtered tag');
     check('the tag filter shows only tagged clips', (await panel.eval("document.querySelectorAll('#media .item').length")) === 1);
     await choose('library-tag', '');
-    check('search finds a clip by its tag', (await search('#funny')) === 1);
+    await search('#funny');
+    check('search finds a clip by its tag', (await items()).length === 1);
     await search('');
 
     // Hovering over a video scrubs through it.

@@ -3,15 +3,20 @@ const $ = (id) => document.getElementById(id);
 let settings;
 let status = { state: 'stopped', buffering: false, recording: false };
 let capture = { mode: 'desktop' };
+let switchingCaptureSource = false;
 // Only for as long as the panel is open; the next time it opens, the suggestion shows again if it still applies.
 let cardHdrDismissed = false;
 // Each capture card's sizes and highest frame rates, by device id. Null while being read.
 const cardModes = {};
 let media = [];
+const PAGE_SIZE = 40;
+let page = { total: 0, kindTotal: 0, offset: 0 };
+let mediaRequest = 0;
+let searchTimer;
 let kind = 'clip';
 let chosenLength = null;
 let audioChoices = { outputs: [], inputs: [], apps: [] };
-const selected = new Set();
+const selected = new Map();
 const info = new Map(); // file|mtime -> { url, duration }
 let activeProfile = null;
 let activeBuffer = null; // The running game's profile can use a different buffer from Settings.
@@ -88,17 +93,19 @@ function renderStatus() {
     fallback: capture.app ?? 'Fullscreen app',
     private: capture.app ?? 'Protected game',
     card: 'Capture card',
+    manual: settings?.manualTarget?.region ? 'Screen region' : settings?.manualTarget?.name ?? 'Manual capture',
   };
   let title = labels[capture.mode] ?? 'Recording';
   let detail = capture.mode === 'game' ? 'Game capture' : capture.mode === 'fallback' ? 'Recording its monitor' : capture.mode === 'detecting' ? 'Recording its monitor for now' : 'Waiting for a game';
   if (capture.mode === 'card') detail = capture.noPicture ? 'No picture from the card. Close it in other apps such as OBS, and check the console is on with HDCP off. Afterclip keeps trying.' : 'Recording your capture card';
+  else if (capture.mode === 'manual') detail = 'Pinned capture target';
   else if (capture.mode === 'private') detail = 'Video hidden by Capture privacy';
   else if (capture.mode !== 'game' && settings?.gameProfiles.some((game) => game.capturePrivacy)) detail = 'Monitor capture disabled by Capture privacy';
   if (status.state === 'error') { title = 'Capture stopped'; detail = status.message ?? ''; }
   else if (status.waitingForGame) { title = 'Waiting for a game'; detail = 'The buffer starts when a game opens'; }
   else if (status.waitingForSignal) { title = 'Capture card: no signal'; detail = 'The buffer is paused, and starts again when a picture arrives'; }
   else if (!ready) { title = 'Starting capture'; detail = ''; }
-  else if (status.recording) { detail = `Full recording running · ${detail}`; }
+  else if (status.recording) { detail = `${status.recordingPaused ? 'Full recording paused' : 'Full recording running'} · ${detail}`; }
   $('capture-title').textContent = title;
   $('capture-detail').textContent = detail;
   $('capture-detail').title = detail;
@@ -108,13 +115,19 @@ function renderStatus() {
   rec.classList.toggle('on', status.recording);
   // Recording doesn't need a game, so it can start the buffer that's waiting for one.
   rec.disabled = status.state !== 'ready' && !status.waitingForGame;
+  $('record-pause').hidden = !status.recording || !status.canPauseRecording;
+  $('record-pause').textContent = status.recordingPaused ? 'Resume' : 'Pause';
+  renderCaptureSource();
+  $('manual-apply').disabled = !!status.recording;
+  $('capture-preset-load').disabled = status.recording || !$('capture-preset').value;
   $('save-clip').disabled = !status.buffering;
+  $('instant-replay').disabled = !status.buffering;
 
   const cleanMic = settings?.cleanMic ?? false;
   $('clean-mic').classList.toggle('on', cleanMic);
   $('clean-mic').setAttribute('aria-pressed', String(cleanMic));
   $('cleanMicSwitch').checked = cleanMic;
-  $('marker').hidden = !status.recording;
+  $('marker').hidden = !status.recording || status.recordingPaused;
   const micMuted = settings?.micMuted ?? false;
   $('mic').classList.toggle('muted', micMuted);
   $('mic').setAttribute('aria-pressed', String(micMuted));
@@ -202,11 +215,25 @@ function shineBuffer() {
   card.classList.add('saved');
 }
 
+function renderCaptureSource() {
+  $('capture-source').hidden = !settings?.captureCard;
+  if (!settings?.captureCard) return;
+  const button = $('switch-capture-source');
+  const replay = $('switch-replay');
+  button.textContent = switchingCaptureSource ? 'Switching…' : settings.recordThisPc || !settings.captureCardDevice ? 'Record the capture card' : 'Record this PC instead';
+  replay.disabled = switchingCaptureSource || status.recording || !settings.captureCardDevice;
+  button.disabled = replay.disabled || (replay.value !== '' && !status.buffering);
+  button.title = !settings.captureCardDevice ? 'Choose a capture card in Video settings.'
+    : status.recording ? 'Stop recording before switching sources.'
+      : replay.value === '' ? 'Switching restarts capture and clears the buffer.'
+        : status.buffering ? 'Save a replay before switching sources.' : 'There is no replay buffer to save.';
+}
+
 function renderSummary() {
   if (!settings) return;
   const quality = settings.quality === 'full' ? 'Full' : settings.quality.charAt(0).toUpperCase() + settings.quality.slice(1);
   const where = `${status.bufferOnDisk ? ' on disk' : ''}`;
-  if (settings.captureCard && settings.captureCardDevice) {
+  if (settings.captureCard && !settings.recordThisPc && settings.captureCardDevice) {
     const height = Number(settings.cardResolution);
     $('summary').textContent = `Capture card · ${height === 2160 ? '4K' : `${height}p`}${status.hdr ? ' · HDR' : ''}${settings.verticalMode ? ' · Vertical' : ''} · ${bufferLabel(settings.bufferSeconds)} buffer${where} · ${settings.cardFps} FPS`;
     return;
@@ -381,7 +408,7 @@ async function deleteSelected() {
     return;
   }
   disarmDelete();
-  const files = [...selected];
+  const files = [...selected.keys()];
   const results = await Promise.allSettled(files.map(async (file) => {
     await api.invoke('trash', file);
     selected.delete(file);
@@ -436,27 +463,28 @@ function setLibrary(open) {
   $('view-all').hidden = open;
   $('open-editor').hidden = !open;
   $('library-tools').hidden = !open;
-  renderMedia();
+  if (!open) $('library-page').hidden = true;
+  return loadMedia(0);
 }
 
 const gameOf = (m) => m.game ?? parseName(m.name).game;
 const tagsOf = (m) => m.tags ?? [];
 
 /** The tag filter offers the tags in use, and stays hidden until there are some. */
-function renderTagFilter(all) {
+function renderTagFilter(tags) {
   const select = $('library-tag');
   const chosen = select.value;
-  const tags = [...new Set(all.flatMap(tagsOf))].sort((a, b) => a.localeCompare(b));
+  tags.sort((a, b) => a.localeCompare(b));
   select.replaceChildren(...[['', 'All tags'], ...tags.map((t) => [t, `#${t}`])].map(([value, label]) => new Option(label, value)));
   select.value = tags.includes(chosen) ? chosen : '';
   select.hidden = tags.length === 0;
 }
 
 /** The game filter only offers games you have clips of, plus whatever's chosen. */
-function renderGameFilter(all) {
+function renderGameFilter(games) {
   const select = $('library-game');
   const chosen = select.value;
-  const games = [...new Set(all.map(gameOf))].sort((a, b) => a.localeCompare(b));
+  games.sort((a, b) => a.localeCompare(b));
   const options = [['', 'All games'], ...games.map((g) => [g, g])].map(([value, label]) => {
     const o = document.createElement('option');
     o.value = value;
@@ -467,29 +495,19 @@ function renderGameFilter(all) {
   select.value = games.includes(chosen) ? chosen : '';
 }
 
-const SORTS = {
-  newest: (a, b) => b.mtime - a.mtime,
-  oldest: (a, b) => a.mtime - b.mtime,
-  largest: (a, b) => b.size - a.size,
-  name: (a, b) => a.name.localeCompare(b.name),
-};
-
 /** The game session being looked over, from its card on the home page, or null. */
 let sessionFilter = null;
 let lastSession = null;
-
-const inSession = (m, s) => m.mtime >= s.startMs && m.mtime <= s.endMs;
 
 /** The card on the home page after a game closes, saying how many clips it saved. */
 function renderSession() {
   const card = $('session');
   card.hidden = !lastSession || libraryOpen;
   if (!lastSession) return;
-  const clips = media.filter((m) => m.kind === 'clip' && inSession(m, lastSession));
-  const games = [...new Set(clips.map(gameOf))];
-  const count = `${clips.length} ${clips.length === 1 ? 'clip' : 'clips'}`;
-  $('session-text').textContent = games.length === 1 ? `Last ${games[0]} session: ${count}` : `Last session: ${count}`;
-  if (!clips.length) card.hidden = true;
+  const { clips, game } = lastSession;
+  const count = `${clips} ${clips === 1 ? 'clip' : 'clips'}`;
+  $('session-text').textContent = game ? `Last ${game} session: ${count}` : `Last session: ${count}`;
+  if (!clips) card.hidden = true;
 }
 
 function reviewSession() {
@@ -504,17 +522,38 @@ function reviewSession() {
   setLibrary(true);
 }
 
-function filtered(all) {
-  const words = $('library-search').value.trim().toLowerCase();
-  const game = $('library-game').value;
-  const tag = $('library-tag').value;
-  return all
-    .filter((m) => !sessionFilter || inSession(m, sessionFilter))
-    .filter((m) => !favouritesOnly || m.favourite)
-    .filter((m) => !game || gameOf(m) === game)
-    .filter((m) => !tag || tagsOf(m).includes(tag))
-    .filter((m) => !words || `${m.name} ${gameOf(m)} ${tagsOf(m).map((t) => `#${t}`).join(' ')}`.toLowerCase().includes(words))
-    .sort(SORTS[$('library-sort').value] ?? SORTS.newest);
+function mediaFilters() {
+  if (!libraryOpen) return { kind };
+  return { kind, search: $('library-search').value, game: $('library-game').value, tag: $('library-tag').value,
+    favourites: favouritesOnly, sort: $('library-sort').value,
+    session: sessionFilter ? [sessionFilter.startMs, sessionFilter.endMs] : null };
+}
+
+async function loadMedia(offset = page.offset) {
+  clearTimeout(searchTimer);
+  const request = ++mediaRequest;
+  const filters = mediaFilters();
+  try {
+    const next = await api.invoke('media-page', { ...filters, offset, facets: libraryOpen,
+      selected: [...selected.keys()], limit: libraryOpen ? PAGE_SIZE : HOME_CLIPS });
+    if (request !== mediaRequest) return;
+    if (libraryOpen) {
+      renderGameFilter(next.games);
+      renderTagFilter(next.tags);
+      if (filters.game !== $('library-game').value || filters.tag !== $('library-tag').value) return loadMedia(0);
+    }
+    const offsetChanged = page.offset !== next.offset;
+    page = next;
+    media = next.items;
+    for (const file of next.missingSelection) selected.delete(file);
+    for (const item of media) if (selected.has(item.file)) selected.set(item.file, item);
+    if (!renaming && !tagging) {
+      renderMedia();
+      if (offsetChanged) $('media').scrollTop = 0;
+    }
+  } catch (error) {
+    if (request === mediaRequest) showBanner(errorText(error), 'bad');
+  }
 }
 
 function renameField(m, title) {
@@ -575,20 +614,21 @@ function tagField(m) {
 }
 
 function renderMedia() {
-  const all = media.filter((m) => m.kind === kind);
-  renderGameFilter(all);
-  renderTagFilter(all);
-  const shown = libraryOpen ? filtered(all) : all.slice(0, HOME_CLIPS);
+  const shown = media;
   $('session-filter').hidden = !sessionFilter;
   renderSession();
-  $('view-all').textContent = `View all (${all.length})`;
+  $('view-all').textContent = `View all (${page.kindTotal})`;
+  $('library-page').hidden = !libraryOpen || page.total <= PAGE_SIZE;
+  $('library-prev').disabled = page.offset === 0;
+  $('library-next').disabled = page.offset + shown.length >= page.total;
+  $('library-range').textContent = `${page.offset + 1}–${page.offset + shown.length} of ${page.total}`;
   $('make-reel').hidden = kind === 'screenshot';
   $('find-overlaps').hidden = kind !== 'clip';
   if (kind !== 'clip') $('overlaps').hidden = true;
   $('library-title').textContent = KIND_TEXT[kind].title;
   const empty = $('empty');
   empty.hidden = shown.length > 0;
-  const nothingMatches = libraryOpen && all.length > 0;
+  const nothingMatches = libraryOpen && page.kindTotal > 0;
   empty.textContent = nothingMatches ? 'Nothing matches that.' : KIND_TEXT[kind].empty;
   observer.disconnect();
   $('media').replaceChildren(...shown.map((m) => {
@@ -599,6 +639,8 @@ function renderMedia() {
     thumb.className = 'thumb';
     thumb.setAttribute('aria-label', `${m.kind === 'screenshot' ? 'Open' : 'Play'} ${m.name}`);
     thumb.title = `Click to ${m.kind === 'screenshot' ? 'open' : 'play'}, or drag into another app`;
+    thumb.disabled = m.available === false;
+    if (thumb.disabled) thumb.title = 'Connect the archive drive to open this file';
     thumb.onclick = () => { if (!justDragged) api.invoke('open', m.file).catch((e) => showBanner(errorText(e), 'bad')); };
     const img = document.createElement('img');
     img.alt = '';
@@ -611,8 +653,8 @@ function renderMedia() {
     thumb.dataset.file = m.file;
     thumb.dataset.key = key;
     const known = info.get(key);
-    if (known) applyInfo(thumb, known); else observer.observe(thumb);
-    if (m.kind !== 'screenshot') wireScrub(thumb, m, key, libraryOpen);
+    if (known) applyInfo(thumb, known); else if (m.available !== false) observer.observe(thumb);
+    if (m.kind !== 'screenshot' && m.available !== false) wireScrub(thumb, m, key, libraryOpen);
 
     const text = document.createElement('div');
     text.className = 'item-text';
@@ -624,7 +666,7 @@ function renderMedia() {
     sub.className = 'item-sub';
     // A renamed clip's title no longer says which game it came from.
     const tags = tagsOf(m).map((t) => `#${t}`).join(' ');
-    sub.textContent = `${m.game && m.game !== shownName ? `${m.game} · ` : ''}${timeAgo(m.mtime)} · ${sizeLabel(m.size)}${tags ? ` · ${tags}` : ''}`;
+    sub.textContent = `${m.archived ? (m.available ? 'Archived · ' : 'Archive offline · ') : ''}${m.game && m.game !== shownName ? `${m.game} · ` : ''}${timeAgo(m.mtime)} · ${sizeLabel(m.size)}${tags ? ` · ${tags}` : ''}`;
     sub.title = tags ? `${m.name}\n${tags}` : m.name;
     if (renaming === m.file) text.append(renameField(m, shownName), sub);
     else if (tagging === m.file) text.append(title, tagField(m));
@@ -654,13 +696,15 @@ function renderMedia() {
     pick.title = m.kind === 'screenshot' ? 'Select to delete together' : 'Select to edit or delete together';
     pick.setAttribute('aria-label', `Select ${m.name}`);
     pick.checked = selected.has(m.file);
+    pick.disabled = m.available === false || m.archived;
     pick.onchange = () => {
-      if (pick.checked) selected.add(m.file); else selected.delete(m.file);
+      if (pick.checked) selected.set(m.file, m); else selected.delete(m.file);
       li.classList.toggle('selected', pick.checked);
       renderSelection();
     };
     const star = document.createElement('button');
     star.className = 'star';
+    star.disabled = m.available === false;
     star.classList.toggle('on', !!m.favourite);
     star.setAttribute('aria-pressed', String(!!m.favourite));
     star.setAttribute('aria-label', `${m.favourite ? 'Remove from favourites' : 'Add to favourites'}: ${m.name}`);
@@ -673,7 +717,7 @@ function renderMedia() {
     };
     actions.append(star, more, pick);
     li.append(thumb, text, actions);
-    wireDrag(li, m);
+    if (m.available !== false) wireDrag(li, m);
     return li;
   }));
   renderSelection();
@@ -690,6 +734,18 @@ function buildMenu(m) {
     b.onclick = () => { closeMenus(); fn(); };
     return b;
   };
+  if (m.archived) {
+    if (m.available) {
+      menu.append(item('Bring back to this PC', async () => {
+        try {
+          await api.invoke('bring-media-back', m.file);
+          showBanner('Back on this PC.', 'good');
+          refresh();
+        } catch (error) { showBanner(errorText(error), 'bad'); }
+      }), item('Show in archive folder', () => api.invoke('reveal', m.file)), item('Tags', () => { tagging = m.file; renderMedia(); }));
+    } else menu.append(item('Archive drive is offline', () => showBanner('Connect the archive drive to access this file.', 'bad')));
+    return menu;
+  }
   menu.append(
     ...(m.kind !== 'screenshot' ? [item('Edit and share', () => openShare(m))] : []),
     item('Rename', () => { renaming = m.file; renderMedia(); }),
@@ -725,7 +781,6 @@ async function refresh() {
   const state = await api.invoke('state');
   status = state.status;
   capture = state.capture;
-  media = state.media;
   activeProfile = state.activeProfile ?? null;
   activeBuffer = state.activeBufferSeconds ?? null;
   update = state.update ?? update;
@@ -743,16 +798,18 @@ async function refresh() {
   renderUpdate();
   renderUsageOffer();
   renderStorageUsed();
-  // Only this comes from the backend after startup: the form owns the rest while it's being edited.
+  // These controls can also change outside the panel. The form owns the rest while it's being edited.
   if (settings) {
     settings.micMuted = state.settings.micMuted;
     settings.cleanMic = state.settings.cleanMic;
-    // The Stream Deck can switch the webcam too.
-    if (settings.captureCard !== state.settings.captureCard) {
-      settings.captureCard = state.settings.captureCard;
-      $('captureCard').checked = settings.captureCard;
-      renderCard();
-      renderSummary();
+    if (!saving && !saveTimer && (settings.captureCard !== state.settings.captureCard || settings.recordThisPc !== state.settings.recordThisPc)) {
+      if (settings.captureCard !== state.settings.captureCard) {
+        settings.captureCard = state.settings.captureCard;
+        $('captureCard').checked = settings.captureCard;
+        renderCard();
+      }
+      settings.recordThisPc = state.settings.recordThisPc;
+      renderEstimate();
     }
     if (settings.cameraEnabled !== state.settings.cameraEnabled) {
       settings.cameraEnabled = state.settings.cameraEnabled;
@@ -761,11 +818,9 @@ async function refresh() {
     }
   }
   renderEncoderNote(state.encoderInUse);
-  const files = new Set(media.map((m) => m.file));
-  for (const f of selected) if (!files.has(f)) selected.delete(f);
   renderStatus();
   // Redrawing would throw away a name or tags being typed.
-  if (!renaming && !tagging) renderMedia();
+  if (!renaming && !tagging) await loadMedia();
   return state;
 }
 
@@ -939,8 +994,9 @@ function renderCard() {
   $('cardHdr').checked = settings.cardHdr;
   $('cardAudioOwnTrack').checked = settings.cardAudioOwnTrack;
   $('cardPauseWithoutSignal').checked = settings.cardPauseWithoutSignal;
-  if (!$('card-level').childElementCount) {
-    $('card-level').append(levelControl(CARD_AUDIO_INDEX, settings.cardAudioVolume, (v) => { settings.cardAudioVolume = v; }));
+  const volume = $('card-level').querySelector('.volume');
+  if (!volume || Number(volume.value) !== Math.round(settings.cardAudioVolume * 100)) {
+    $('card-level').replaceChildren(levelControl(CARD_AUDIO_INDEX, settings.cardAudioVolume, (v) => { settings.cardAudioVolume = v; }));
   }
   renderCardModes();
   const doubled = on && cardChoices?.doubled;
@@ -948,6 +1004,75 @@ function renderCard() {
   $('card-doubled').textContent = doubled ? `Your audio source ${doubled} is the capture card's sound too, so it would be recorded twice. Choose your real mic in Settings, under Audio.` : '';
   updateLiveViews();
 }
+
+const CAPTURE_PRESET_FIELDS = ['captureCardDevice', 'captureCardAudio', 'cardResolution', 'cardFps', 'cardBitrateKbps',
+  'cardHdr', 'cardAudioVolume', 'cardAudioOwnTrack', 'cardPauseWithoutSignal'];
+
+function renderCapturePresets(selected = $('capture-preset').value) {
+  const select = $('capture-preset');
+  select.replaceChildren(new Option('Choose a capture preset', ''), ...settings.capturePresets.map((p) => new Option(p.name, p.name)));
+  select.value = settings.capturePresets.some((p) => p.name === selected) ? selected : '';
+  $('capture-preset-load').disabled = status.recording || !select.value;
+  $('capture-preset-remove').disabled = !select.value;
+}
+
+function showSettingsError(message) {
+  clearTimeout(saveNow.reset);
+  $('save-note').classList.add('warn');
+  $('save-note').textContent = message;
+}
+
+const regionInputs = ['manual-x', 'manual-y', 'manual-w', 'manual-h'];
+let captureTargets = {};
+
+function renderManualTargets(preferred) {
+  const type = $('manual-kind').value;
+  const device = $('manual-device');
+  const selected = preferred ?? device.value;
+  const targets = (type === 'window' ? captureTargets.windows : captureTargets.monitors) ?? [];
+  device.replaceChildren(new Option('Choose a target', ''), ...targets.filter(({ id }) => id !== 'DUMMY').map(({ id, name }) => new Option(name, id)));
+  if (selected && ![...device.options].some((option) => option.value === selected) && settings.manualTarget?.id === selected) {
+    device.add(new Option(settings.manualTarget.name, selected));
+  }
+  device.value = [...device.options].some((option) => option.value === selected) ? selected : '';
+  device.hidden = $('manual-refresh').hidden = !type;
+  $('manual-region').hidden = type !== 'region';
+}
+
+function fillManualTarget() {
+  const target = settings.manualTarget;
+  $('manual-kind').value = target?.region ? 'region' : target?.kind ?? '';
+  if (target?.region) regionInputs.forEach((id, index) => { $(id).value = target.region[index]; });
+  renderManualTargets(target?.id ?? '');
+}
+
+async function loadManualTargets() {
+  renderManualTargets();
+  if (!$('manual-kind').value) return;
+  try {
+    captureTargets = await api.invoke('capture-targets');
+    renderManualTargets();
+  } catch (error) { showSettingsError(errorText(error)); }
+}
+
+$('manual-kind').onchange = $('manual-refresh').onclick = loadManualTargets;
+$('manual-apply').onclick = () => {
+  const type = $('manual-kind').value;
+  const device = $('manual-device');
+  if (type && !device.value) return showSettingsError('Choose a capture target.');
+  if ((type === 'monitor' || type === 'region') && settings.gameProfiles.some((profile) => profile.capturePrivacy)) {
+    return showSettingsError('Choose a window while Capture privacy is enabled.');
+  }
+  const region = type === 'region' ? regionInputs.map((id) => $(id).valueAsNumber) : null;
+  if (region) {
+    const [x, y, width, height] = region;
+    if (!region.every(Number.isInteger) || x < 0 || y < 0 || width < 1 || height < 1 || x + width > 16384 || y + height > 16384) {
+      return showSettingsError('Enter a valid screen region.');
+    }
+  }
+  settings.manualTarget = type ? { kind: type === 'window' ? 'window' : 'monitor', id: device.value, name: device.selectedOptions[0].textContent, region } : null;
+  scheduleSave();
+};
 
 /**
  * Greys out the card sizes and frame rates the chosen card doesn't send, uncompressed, and says what happens
@@ -1297,7 +1422,8 @@ function addAudio(addKind) {
 async function renderEstimate() {
   const seconds = Number($('bufferMinutes').value) * 60;
   // The card has its own quality, so the memory it needs follows that while it's on.
-  const bitrateKbps = Number($($('captureCard').checked ? 'cardBitrateKbps' : 'bitrateKbps').value);
+  const useCard = $('captureCard').checked && !settings?.recordThisPc && $('captureCardDevice').value;
+  const bitrateKbps = Number($(useCard ? 'cardBitrateKbps' : 'bitrateKbps').value);
   const mb = await api.invoke('estimate', { bufferSeconds: seconds, bitrateKbps });
   const size = (n) => (n >= 1024 ? `${(n / 1024).toFixed(1)} GB` : `${n} MB`);
   const note = $('estimate');
@@ -1845,8 +1971,11 @@ function fillForm() {
   $('remotePort').value = settings.remotePort;
   renderCamera();
   renderCard();
+  renderCapturePresets();
+  fillManualTarget();
   bindHotkey($('starClipHotkey'), () => settings.starClipHotkey, (v) => { settings.starClipHotkey = v; scheduleSave(); });
   bindHotkey($('recordHotkey'), () => settings.recordHotkey, (v) => { settings.recordHotkey = v; scheduleSave(); });
+  bindHotkey($('replayHotkey'), () => settings.replayHotkey, (v) => { settings.replayHotkey = v; scheduleSave(); });
   bindHotkey($('micHotkey'), () => settings.micHotkey, (v) => { settings.micHotkey = v; scheduleSave(); });
   bindHotkey($('markerHotkey'), () => settings.markerHotkey, (v) => { settings.markerHotkey = v; scheduleSave(); });
   bindHotkey($('screenshotHotkey'), () => settings.screenshotHotkey, (v) => { settings.screenshotHotkey = v; scheduleSave(); });
@@ -1858,7 +1987,7 @@ function fillForm() {
 
 const SWITCHES = ['gameAudio', 'gameAudioOwnTrack', 'runAsAdmin', 'toastEnabled', 'beepEnabled', 'launchOnStartup', 'startMinimized', 'closeToTray', 'autoUpdate',
   'bufferOnlyInGames', 'cameraEnabled', 'verticalFaceCam', 'pushToTalk', 'gameFolders', 'remoteStreamDeck', 'verticalMode', 'evenAudio', 'autoClip', 'keepTagged',
-  'diskBuffer', 'freeMemoryInGames', 'hdrCapture', 'weeklyReel', 'captureCard', 'extendOnDoublePress'];
+  'diskBuffer', 'freeMemoryInGames', 'hdrCapture', 'weeklyReel', 'captureCard', 'extendOnDoublePress', 'isolatedWebcam', 'pauseableRecording'];
 const TYPING_DELAY_MS = 1000; // Long enough to finish typing, because a restart clears the buffer.
 const NOTE_DEFAULT = 'Changes save automatically.';
 let saveTimer = null;
@@ -1975,7 +2104,7 @@ function showPane(id) {
   if (id === 'audio') loadAudioChoices();
   if (id === 'games') renderGamePicker();
   if (id === 'controls') fillController();
-  if (id === 'video') { loadCameraChoices(); loadCardChoices(); }
+  if (id === 'video') { loadCameraChoices(); loadCardChoices(); loadManualTargets(); }
   updateLiveViews();
 }
 
@@ -2057,7 +2186,8 @@ api.on('feedback', (f) => {
     const total = Math.round(f.seconds);
     showBanner(`Your weekly reel is ready: ${f.clips} clips, ${Math.floor(total / 60)}:${String(total % 60).padStart(2, '0')}. It's tagged #reel.`, 'good');
   } else if (f.kind === 'card' && f.ok) {
-    showBanner(f.cardOn ? 'Recording the capture card' : 'Recording this PC', 'good');
+    const source = f.cardOn ? 'Recording the capture card' : 'Recording this PC';
+    showBanner(f.replaySaved ? `Replay saved. ${source}.` : source, 'good');
   } else if (f.kind === 'camera' && f.ok) {
     showBanner(f.cameraOn ? 'Webcam is on' : 'Webcam is off', 'good');
   } else if (f.kind === 'favourite' && f.ok) {
@@ -2075,20 +2205,31 @@ document.addEventListener('click', closeMenus);
 document.querySelectorAll('.tab').forEach((tab) => {
   tab.onclick = () => {
     kind = tab.dataset.kind;
+    $('library-search').placeholder = kind === 'screenshot' ? 'Search names or text in screenshots' : 'Search clips';
     document.querySelectorAll('.tab').forEach((t) => t.classList.toggle('active', t === tab));
-    renderMedia();
+    loadMedia(0);
   };
 });
 document.querySelectorAll('[data-add]').forEach((b) => { b.onclick = () => addAudio(b.dataset.add); });
 $('open-settings').onclick = () => showView('settings');
-$('library-search').oninput = renderMedia;
-$('library-game').onchange = () => renderMedia();
-$('library-tag').onchange = () => renderMedia();
-$('library-sort').onchange = () => renderMedia();
+$('library-search').oninput = () => {
+  ++mediaRequest;
+  clearTimeout(searchTimer);
+  searchTimer = setTimeout(() => {
+    loadMedia(0);
+    const active = () => libraryOpen && kind === 'screenshot' && !!$('library-search').value.trim();
+    if (active()) indexScreenshotText(active, showBanner);
+  }, 140);
+};
+$('library-game').onchange = () => loadMedia(0);
+$('library-tag').onchange = () => loadMedia(0);
+$('library-sort').onchange = () => loadMedia(0);
+$('library-prev').onclick = () => loadMedia(Math.max(0, page.offset - PAGE_SIZE));
+$('library-next').onclick = () => loadMedia(page.offset + PAGE_SIZE);
 $('library-favourites').onclick = () => {
   favouritesOnly = !favouritesOnly;
   $('library-favourites').setAttribute('aria-pressed', String(favouritesOnly));
-  renderMedia();
+  loadMedia(0);
 };
 $('update-now').onclick = () => api.invoke('install-update').catch((e) => showBanner(errorText(e), 'bad'));
 $('update-skip').onclick = () => api.invoke('skip-update').then(() => {
@@ -2127,7 +2268,7 @@ $('session-dismiss').onclick = async () => {
   renderSession();
   await api.invoke('dismiss-session').catch(() => {});
 };
-$('session-filter').onclick = () => { sessionFilter = null; renderMedia(); };
+$('session-filter').onclick = () => { sessionFilter = null; loadMedia(0); };
 
 // The Delete key deletes what's selected, with the same second press for more than one as the Delete button.
 document.addEventListener('keydown', (e) => {
@@ -2169,6 +2310,39 @@ $('new-remote-key').onclick = async () => {
 
 $('cameraDevice').onchange = () => { settings.cameraDevice = $('cameraDevice').value; scheduleSave(); };
 $('captureCard').onchange = () => { renderCard(); renderSummary(); renderEstimate(); scheduleSave(); };
+$('capture-preset').onchange = () => {
+  $('capture-preset-name').value = $('capture-preset').value;
+  renderCapturePresets();
+};
+$('capture-preset-save').onclick = () => {
+  const name = $('capture-preset-name').value.trim();
+  if (!name) return showSettingsError('Name your capture preset.');
+  readForm();
+  if (!settings.captureCardDevice) return showSettingsError('Choose a capture card first.');
+  const existing = settings.capturePresets.findIndex((p) => p.name.toLowerCase() === name.toLowerCase());
+  if (existing < 0 && settings.capturePresets.length >= 24) return showSettingsError('Remove a capture preset before adding another.');
+  const preset = { name };
+  for (const field of CAPTURE_PRESET_FIELDS) preset[field] = settings[field];
+  settings.capturePresets.splice(existing < 0 ? settings.capturePresets.length : existing, existing < 0 ? 0 : 1, preset);
+  renderCapturePresets(name);
+  scheduleSave();
+};
+$('capture-preset-load').onclick = () => {
+  const preset = settings.capturePresets.find((p) => p.name === $('capture-preset').value);
+  if (!preset || status.recording) return;
+  for (const field of CAPTURE_PRESET_FIELDS) settings[field] = preset[field];
+  renderCard();
+  renderSummary();
+  renderEstimate();
+  scheduleSave();
+};
+$('capture-preset-remove').onclick = () => {
+  const name = $('capture-preset').value;
+  settings.capturePresets = settings.capturePresets.filter((p) => p.name !== name);
+  $('capture-preset-name').value = '';
+  renderCapturePresets('');
+  scheduleSave();
+};
 $('captureCardDevice').onchange = () => {
   settings.captureCardDevice = $('captureCardDevice').value;
   settings.captureCardAudio = matchingCardAudio(settings.captureCardDevice);
@@ -2204,17 +2378,37 @@ $('runAsAdmin').onchange = async () => {
 };
 $('save-clip').onclick = () => api.invoke('clip', chosenLength).catch(() => undefined);
 $('record').onclick = () => api.invoke('toggle-record').catch(() => undefined);
+$('record-pause').onclick = () => api.invoke('pause-recording').catch((error) => showBanner(errorText(error), 'bad'));
+for (const id of ['isolatedWebcam', 'pauseableRecording']) $(id).onchange = () => scheduleSave();
+$('instant-replay').onclick = () => api.invoke('show-replay').catch((error) => showBanner(errorText(error), 'bad'));
+$('switch-replay').onchange = renderCaptureSource;
+$('switch-capture-source').onclick = async () => {
+  const replay = $('switch-replay');
+  const seconds = replay.value === '' ? null : Number(replay.value);
+  switchingCaptureSource = true;
+  renderCaptureSource();
+  try {
+    await api.invoke('switch-capture-source', seconds);
+    replay.value = '';
+    await refresh();
+  } catch (e) {
+    showBanner(errorText(e), 'bad');
+  } finally {
+    switchingCaptureSource = false;
+    renderCaptureSource();
+  }
+};
 $('open-editor').onclick = () => api.invoke('open-editor', []);
 // More than this is too long to trim comfortably in one go.
 const MAX_REEL_CLIPS = 30;
-$('make-reel').onclick = () => {
-  const shown = filtered(media.filter((m) => m.kind === kind)).sort(SORTS.oldest);
-  if (!shown.length) { showBanner('Nothing is shown to make a reel from. Try another filter.', 'bad'); return; }
-  const files = shown.slice(-MAX_REEL_CLIPS).map((m) => m.file);
-  const left = shown.length - files.length;
-  api.invoke('open-editor', files)
-    .then(() => showBanner(left > 0 ? `Opened the newest ${files.length} in the editor. Trim them, then Merge and save.` : `Opened ${files.length} in the editor. Trim them, then Merge and save.`, 'good'))
-    .catch((e) => showBanner(errorText(e), 'bad'));
+$('make-reel').onclick = async () => {
+  try {
+    const reel = await api.invoke('media-page', { ...mediaFilters(), newestReel: true, limit: MAX_REEL_CLIPS });
+    const files = reel.items.map((m) => m.file);
+    if (!files.length) return showBanner('Nothing matches these filters. Try another filter.', 'bad');
+    await api.invoke('open-editor', files);
+    showBanner(`Opened ${reel.total > files.length ? 'the newest ' : ''}${files.length} in the editor. Trim them, then Merge and save.`, 'good');
+  } catch (error) { showBanner(errorText(error), 'bad'); }
 };
 /** Pairs of clips that show the same moment, each with a way to drop the shorter one or keep both. */
 async function findOverlaps() {
@@ -2283,7 +2477,7 @@ ${p.keep.name}`;
 }
 $('find-overlaps').onclick = findOverlaps;
 $('merge-selected').onclick = () => {
-  const ordered = media.filter((m) => selected.has(m.file) && m.kind !== 'screenshot').reverse().map((m) => m.file);
+  const ordered = [...selected.values()].filter((m) => m.kind !== 'screenshot').sort((a, b) => a.mtime - b.mtime).map((m) => m.file);
   api.invoke('open-editor', ordered);
   selected.clear();
   renderMedia();
@@ -2291,7 +2485,7 @@ $('merge-selected').onclick = () => {
 $('delete-selected').onclick = deleteSelected;
 $('clear-selected').onclick = () => { selected.clear(); renderMedia(); };
 $('open-studio').onclick = () => api.invoke('open-studio').catch((error) => showBanner(errorText(error), 'bad'));
-$('batch-selected').onclick = () => api.invoke('open-studio', [...selected]).catch((error) => showBanner(errorText(error), 'bad'));
+$('batch-selected').onclick = () => api.invoke('open-studio', [...selected.keys()]).catch((error) => showBanner(errorText(error), 'bad'));
 api.on('studio-import', () => refresh());
 $('restart-admin').onclick = () => api.invoke('restart-admin').catch((e) => showBanner(errorText(e), 'bad'));
 $('audio-missing-fix').onclick = () => { showView('settings'); showPane('audio'); };

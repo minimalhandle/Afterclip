@@ -15,6 +15,9 @@ pub struct Preferences {
     recovery_seconds: u64,
     recovery_mb: u64,
     watch_folder: Option<PathBuf>,
+    archive_folder: Option<PathBuf>,
+    archive_days: u32,
+    archive_keep_local: std::collections::BTreeSet<PathBuf>,
 }
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -48,11 +51,23 @@ fn dir() -> PathBuf {
 }
 
 impl Studio {
+    pub(crate) fn archive_config(&self) -> Option<(PathBuf, u32)> {
+        let prefs = self.prefs.lock().unwrap();
+        prefs.archive_folder.clone().filter(|_| prefs.archive_days > 0).map(|path| (path, prefs.archive_days))
+    }
+
+    pub(crate) fn keep_local(&self, path: &Path) -> bool { self.prefs.lock().unwrap().archive_keep_local.contains(path) }
+
+    pub(crate) fn defer_archive(&self, path: PathBuf) -> Result<(), String> {
+        self.edit(|prefs| { prefs.archive_keep_local.insert(path); })
+    }
+
+    pub(crate) fn set_archive(&self, folder: Option<PathBuf>, days: u32) -> Result<(), String> {
+        self.edit(|prefs| { prefs.archive_folder = folder; prefs.archive_days = days; })
+    }
+
     pub fn load() -> Self {
-        let prefs = fs::read(dir().join("settings.json"))
-            .ok()
-            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-            .unwrap_or_default();
+        let prefs = json_file::read(&dir().join("settings.json"), |data| serde_json::from_slice(data).ok()).unwrap_or_default();
         preserve_previous();
         Self {
             prefs: Mutex::new(prefs),
@@ -71,11 +86,7 @@ impl Studio {
         let mut updated = prefs.clone();
         change(&mut updated);
         fs::create_dir_all(dir()).map_err(|e| e.to_string())?;
-        fs::write(
-            dir().join("settings.json"),
-            serde_json::to_vec_pretty(&updated).map_err(|e| e.to_string())?,
-        )
-        .map_err(|e| e.to_string())?;
+        json_file::write(&dir().join("settings.json"), &updated, |bytes| serde_json::from_slice::<Preferences>(bytes).is_ok()).map_err(|e| e.to_string())?;
         *prefs = updated;
         Ok(())
     }
@@ -699,6 +710,7 @@ pub fn watch_queue(core: Shared) {
                 max_mb: None,
                 layout: None,
                 recipe: Some(job.recipe),
+                precise: false,
             },
         );
         if let Some(entry) = core
@@ -740,6 +752,12 @@ pub fn watch_tools(core: Shared) {
                 let _ = checkpoint(&state, &prefs);
             });
         }
+        if count % 30 == 0 {
+            let state = Arc::clone(&core);
+            thread::spawn(move || {
+                if let Err(error) = media_archive::run(&state) { state.log_ui(&error); }
+            });
+        }
         count += 1;
         thread::sleep(Duration::from_secs(2));
     }
@@ -761,7 +779,7 @@ pub fn studio_state(core: tauri::State<Shared>) -> Value {
         .collect();
     let prefs = state.prefs.lock().unwrap();
     let public = json!({ "recoverySeconds": prefs.recovery_seconds, "recoveryMb": prefs.recovery_mb,
-        "watchFolder": prefs.watch_folder });
+        "watchFolder": prefs.watch_folder, "archiveFolder": prefs.archive_folder, "archiveDays": prefs.archive_days });
     json!({
         "prefs": public, "recovery": recovery, "recipes": recipes,
         "previousReplay": previous_replay().is_file(),

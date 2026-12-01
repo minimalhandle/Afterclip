@@ -13,6 +13,10 @@
 #include <obs-audio-controls.h>
 #include <graphics/vec4.h>
 #include <util/platform.h>
+extern "C" {
+#include <libavformat/avformat.h>
+#include <libavcodec/avcodec.h>
+}
 
 #include <atomic>
 #include <memory>
@@ -28,6 +32,8 @@
 #include <string>
 #include <thread>
 #include <vector>
+
+#include "replay-range.h"
 
 namespace {
 
@@ -69,6 +75,14 @@ obs_source_t *g_gameAudio = nullptr; // Also in g_audioSources, which owns it.
 uint32_t g_gameAudioTrackBit = 0;
 std::string g_gameAudioWindow;
 obs_sceneitem_t *g_displayItem = nullptr, *g_gameItem = nullptr, *g_cardItem = nullptr, *g_cameraItem = nullptr;
+struct CaptureRegion { int x, y, width, height; };
+CaptureRegion g_region{};
+bool g_regionTick = false;
+bool g_isolatedWebcam = false;
+bool g_webcamOn = false;
+bool g_recordCanPause = false;
+obs_view_t *g_webcamView = nullptr;
+obs_scene_t *g_webcamScene = nullptr;
 obs_source_t *g_privacyCard = nullptr;
 // A capture card, such as an Elgato 4K X, recorded instead of the display and game.
 obs_source_t *g_captureCard = nullptr;
@@ -104,6 +118,8 @@ uint32_t g_canvasWidth = 0, g_canvasHeight = 0;
 obs_encoder_t *g_video = nullptr;
 std::vector<obs_encoder_t *> g_audio; // Index 0 is the main mix. The rest are per-source tracks.
 obs_output_t *g_replay = nullptr, *g_record = nullptr;
+ReplayRange g_replayRange;
+uint64_t g_directReplaySaves = 0;
 HANDLE g_recordStopped = nullptr;
 // The buffer on disk: a muxer sharing the buffer's encoders that writes short files one after another, so a long
 // buffer costs disk writes instead of RAM. The app deletes the files that fall out of the buffer's length.
@@ -144,6 +160,8 @@ void emitOutputEvent(const char *event, bool active, const char *extraKey = null
 	obs_data_set_string(d, "event", event);
 	obs_data_set_bool(d, "active", active);
 	obs_data_set_int(d, "code", code);
+	if (active && strcmp(event, "record") == 0)
+		obs_data_set_bool(d, "canPause", g_recordCanPause);
 	if (extraKey)
 		obs_data_set_string(d, extraKey, extra ? extra : "");
 	writeLine(d);
@@ -157,6 +175,7 @@ void onReplayStart(void *, calldata_t *)
 }
 void onReplayStop(void *, calldata_t *cd)
 {
+	g_replayRange.clear();
 	SetEvent(g_replayStopped);
 	if (!g_quietReplayStop.exchange(false))
 		emitOutputEvent("replay", false, nullptr, nullptr, (int)calldata_int(cd, "code"));
@@ -168,6 +187,8 @@ void onRecordStart(void *, calldata_t *) { emitOutputEvent("record", true); }
 void onRecordFileChanged(void *, calldata_t *cd) { emitOutputEvent("recordFile", true, "path", calldata_string(cd, "next_file")); }
 void onRecordStop(void *, calldata_t *cd)
 {
+	if (g_webcamView)
+		obs_view_set_source(g_webcamView, 0, nullptr);
 	emitOutputEvent("record", false, nullptr, nullptr, (int)calldata_int(cd, "code"));
 	SetEvent(g_recordStopped);
 }
@@ -303,6 +324,73 @@ bool aimDisplay(bool hasOrigin, int x, int y, std::string &error)
 	obs_data_set_string(s, "monitor_id", chosen.c_str());
 	obs_source_update(g_display, s);
 	obs_data_release(s);
+	return true;
+}
+
+void updateRegion(void *, float)
+{
+	const int width = (int)obs_source_get_width(g_display);
+	const int height = (int)obs_source_get_height(g_display);
+	const int right = width - g_region.x - g_region.width;
+	const int bottom = height - g_region.y - g_region.height;
+	const bool fits = right >= 0 && bottom >= 0;
+	if (fits) {
+		obs_sceneitem_crop crop{g_region.x, g_region.y, right, bottom};
+		obs_sceneitem_crop current{};
+		obs_sceneitem_get_crop(g_displayItem, &current);
+		if (current.left != crop.left || current.top != crop.top || current.right != crop.right || current.bottom != crop.bottom)
+			obs_sceneitem_set_crop(g_displayItem, &crop);
+	}
+	if (obs_sceneitem_visible(g_displayItem) != fits)
+		obs_sceneitem_set_visible(g_displayItem, fits);
+}
+
+bool addManualTarget(obs_data_t *target, std::string &error)
+{
+	const bool window = strcmp(obs_data_get_string(target, "kind"), "window") == 0;
+	if (g_noMonitorFallback && !window) {
+		error = "Choose a window while Capture privacy is enabled";
+		return false;
+	}
+	const char *kind = window ? "window_capture" : "monitor_capture";
+	const char *key = window ? "window" : "monitor_id";
+	const std::string id = obs_data_get_string(target, "id");
+	obs_properties_t *props = obs_get_source_properties(kind);
+	obs_property_t *choices = props ? obs_properties_get(props, key) : nullptr;
+	bool found = false;
+	for (size_t i = 0; choices && i < obs_property_list_item_count(choices); i++) {
+		const char *value = obs_property_list_item_string(choices, i);
+		if (value && id != "DUMMY" && id == value) {
+			found = true;
+			break;
+		}
+	}
+	if (props)
+		obs_properties_destroy(props);
+	if (!found) {
+		error = "The selected capture target is unavailable. Choose another target in Video settings.";
+		return false;
+	}
+	obs_data_t *settings = obs_data_create();
+	obs_data_set_string(settings, key, id.c_str());
+	if (window)
+		obs_data_set_int(settings, "priority", 0);
+	g_display = createSource(kind, "Manual capture", settings);
+	obs_data_release(settings);
+	if (!g_display) {
+		error = "Could not open the selected capture target";
+		return false;
+	}
+	g_displayItem = obs_scene_add(g_scene, g_display);
+	if (obs_data_t *region = obs_data_get_obj(target, "region")) {
+		g_region = {(int)obs_data_get_int(region, "x"), (int)obs_data_get_int(region, "y"),
+			(int)obs_data_get_int(region, "width"), (int)obs_data_get_int(region, "height")};
+		obs_data_release(region);
+		obs_sceneitem_set_visible(g_displayItem, false);
+		obs_source_inc_showing(g_display);
+		g_regionTick = true;
+		obs_add_tick_callback(updateRegion, nullptr);
+	}
 	return true;
 }
 
@@ -469,6 +557,11 @@ void addStats(obs_data_t *reply)
 	obs_data_set_double(reply, "cpu", g_cpuInfo ? os_cpu_usage_info_query(g_cpuInfo) : 0.0);
 	obs_data_set_int(reply, "memoryMb", (long long)(os_get_proc_resident_size() / (1024 * 1024)));
 	obs_data_set_int(reply, "diskFreeMb", (long long)(os_get_free_disk_space(g_stagingDir.c_str()) / (1024 * 1024)));
+	IO_COUNTERS io{};
+	if (GetProcessIoCounters(GetCurrentProcess(), &io))
+		obs_data_set_int(reply, "captureWriteBytes", (long long)io.WriteTransferCount);
+	obs_data_set_int(reply, "bufferWriteBytes", g_disk ? (long long)obs_output_get_total_bytes(g_disk) : 0);
+	obs_data_set_int(reply, "directReplaySaves", (long long)g_directReplaySaves);
 }
 
 /**
@@ -640,8 +733,9 @@ bool showCamera(bool on)
 {
 	if (!g_camera || !g_cameraItem)
 		return false;
-	obs_sceneitem_set_visible(g_cameraItem, on);
-	layoutGame(on);
+	g_webcamOn = on;
+	obs_sceneitem_set_visible(g_cameraItem, on && !g_isolatedWebcam);
+	layoutGame(on && !g_isolatedWebcam);
 	if (strcmp(obs_source_get_id(g_camera), "dshow_input") == 0)
 		setDeviceOpen(g_camera, on);
 	blog(LOG_INFO, "Webcam %s", on ? "on" : "off");
@@ -689,7 +783,7 @@ void addCamera(obs_data_t *camera, bool testPattern)
 	obs_sceneitem_set_bounds_alignment(g_cameraItem, OBS_ALIGN_CENTER);
 	obs_sceneitem_set_bounds(g_cameraItem, &bounds);
 	obs_sceneitem_set_bounds_crop(g_cameraItem, true);
-	obs_sceneitem_set_visible(g_cameraItem, on);
+	obs_sceneitem_set_visible(g_cameraItem, on && !g_isolatedWebcam);
 }
 
 /**
@@ -1171,6 +1265,11 @@ bool cmdStart(obs_data_t *c, obs_data_t *reply, std::string &error)
 		obs_data_release(card);
 		if (!added)
 			return false;
+	} else if (obs_data_t *target = obs_data_get_obj(c, "manualTarget")) {
+		const bool added = addManualTarget(target, error);
+		obs_data_release(target);
+		if (!added)
+			return false;
 	} else {
 		// Order matters: the game layer sits over the display, and is empty until it hooks.
 		g_display = createSource("monitor_capture", "Display");
@@ -1204,13 +1303,15 @@ bool cmdStart(obs_data_t *c, obs_data_t *reply, std::string &error)
 			camera = nullptr;
 		}
 	}
+	g_isolatedWebcam = obs_data_get_bool(c, "isolatedWebcam");
 	const bool cameraOn = camera && obs_data_get_bool(camera, "on");
+	g_webcamOn = cameraOn;
 	if (camera) {
 		addCamera(camera, testPattern);
 		obs_data_release(camera);
 	}
-	layoutGame(cameraOn);
-	if (g_noMonitorFallback && !testPattern) {
+	layoutGame(cameraOn && !g_isolatedWebcam);
+	if (g_noMonitorFallback && !testPattern && g_game) {
 		obs_data_t *black = obs_data_create();
 		obs_data_set_int(black, "color", 0xff000000);
 		obs_data_set_int(black, "width", width);
@@ -1272,6 +1373,8 @@ bool cmdStart(obs_data_t *c, obs_data_t *reply, std::string &error)
 		error = "Could not create the replay buffer";
 		return false;
 	}
+	g_replayRange.configure(obs_data_get_int(c, "bufferSeconds"), obs_data_get_int(c, "bufferMaxMb"));
+	obs_output_add_packet_callback(g_replay, ReplayRange::packetCallback, &g_replayRange);
 	for (size_t i = 0; i < g_audio.size(); i++)
 		obs_output_set_audio_encoder(g_replay, g_audio[i], i);
 	signal_handler_t *sh = obs_output_get_signal_handler(g_replay);
@@ -1288,8 +1391,95 @@ bool cmdStart(obs_data_t *c, obs_data_t *reply, std::string &error)
 	return true;
 }
 
+void clearWebcamView()
+{
+	if (g_webcamView) {
+		obs_view_remove(g_webcamView);
+		obs_view_destroy(g_webcamView);
+		g_webcamView = nullptr;
+	}
+	if (g_webcamScene) {
+		obs_scene_release(g_webcamScene);
+		g_webcamScene = nullptr;
+	}
+}
+
+bool attachWebcamEncoder()
+{
+	obs_video_info info{};
+	if (!obs_get_video_info(&info))
+		return false;
+	info.base_width = info.output_width = 640;
+	info.base_height = info.output_height = 360;
+	info.output_format = VIDEO_FORMAT_NV12;
+	info.colorspace = VIDEO_CS_709;
+	info.range = VIDEO_RANGE_PARTIAL;
+	g_webcamScene = obs_scene_create("Separate webcam");
+	g_webcamView = obs_view_create();
+	if (!g_webcamScene || !g_webcamView)
+		return false;
+	fitToCanvas(obs_scene_add(g_webcamScene, g_camera), info.base_width, info.base_height);
+	obs_view_set_source(g_webcamView, 0, obs_scene_get_source(g_webcamScene));
+	video_t *video = obs_view_add2(g_webcamView, &info);
+	if (!video)
+		return false;
+	obs_data_t *settings = encoderSettings("obs_x264", 2500, "speed", false);
+	obs_encoder_t *encoder = obs_video_encoder_create("obs_x264", "Webcam", settings, nullptr);
+	obs_data_release(settings);
+	if (!encoder)
+		return false;
+	obs_encoder_set_video(encoder, video);
+	const uint32_t divisor = (uint32_t)(((uint64_t)info.fps_num + 30ull * info.fps_den - 1) / (30ull * info.fps_den));
+	if (divisor > 1)
+		obs_encoder_set_frame_rate_divisor(encoder, divisor);
+	obs_output_set_video_encoder2(g_record, encoder, 1);
+	obs_encoder_release(encoder);
+	return obs_output_get_video_encoder2(g_record, 1) != nullptr;
+}
+
+bool attachRecordingEncoders(bool independent)
+{
+	if (!independent) {
+		obs_output_set_video_encoder(g_record, g_video);
+		for (size_t i = 0; i < g_audio.size(); i++)
+			obs_output_set_audio_encoder(g_record, g_audio[i], i);
+		return true;
+	}
+	// libobs pauses encoders, so the recording needs its own while replay keeps running.
+	obs_data_t *settings = obs_encoder_get_settings(g_video);
+	obs_encoder_t *video = obs_video_encoder_create(obs_encoder_get_id(g_video), "Recording video", settings, nullptr);
+	obs_data_release(settings);
+	if (!video)
+		return false;
+	obs_encoder_set_video(video, obs_get_video());
+	obs_output_set_video_encoder(g_record, video);
+	obs_encoder_release(video);
+	for (size_t i = 0; i < g_audio.size(); i++) {
+		settings = obs_encoder_get_settings(g_audio[i]);
+		obs_encoder_t *audio = obs_audio_encoder_create(obs_encoder_get_id(g_audio[i]), obs_encoder_get_name(g_audio[i]), settings, i, nullptr);
+		obs_data_release(settings);
+		if (!audio)
+			return false;
+		obs_encoder_set_audio(audio, obs_get_audio());
+		obs_output_set_audio_encoder(g_record, audio, i);
+		obs_encoder_release(audio);
+	}
+	return true;
+}
+
 bool cmdRecordStart(obs_data_t *c, std::string &error)
 {
+	if (g_record && (obs_output_active(g_record) || WaitForSingleObject(g_recordStopped, 0) != WAIT_OBJECT_0)) {
+		error = "The previous recording is still stopping";
+		return false;
+	}
+	obs_output_release(g_record);
+	g_record = nullptr;
+	clearWebcamView();
+	if (g_isolatedWebcam && (!g_camera || !g_webcamOn)) {
+		error = "Choose and turn on a webcam for separate webcam recording";
+		return false;
+	}
 	if (!g_record) {
 		g_record = obs_output_create("mp4_output", "Recording", nullptr, nullptr);
 		if (!g_record) {
@@ -1313,14 +1503,22 @@ bool cmdRecordStart(obs_data_t *c, std::string &error)
 	obs_data_set_bool(s, "allow_spaces", true);
 	obs_output_update(g_record, s);
 	obs_data_release(s);
-	// Sharing the buffer's encoders is what makes recording cost no extra encode.
-	obs_output_set_video_encoder(g_record, g_video);
-	for (size_t i = 0; i < g_audio.size(); i++)
-		obs_output_set_audio_encoder(g_record, g_audio[i], i);
+	g_recordCanPause = obs_data_get_bool(c, "pauseable");
+	if (!attachRecordingEncoders(g_recordCanPause) || (g_isolatedWebcam && !attachWebcamEncoder())) {
+		error = "Could not set up the recording encoders";
+		obs_output_release(g_record);
+		g_record = nullptr;
+		clearWebcamView();
+		return false;
+	}
 	ResetEvent(g_recordStopped);
 	if (!obs_output_start(g_record)) {
 		const char *why = obs_output_get_last_error(g_record);
 		error = why ? why : "Recording could not start";
+		obs_output_release(g_record);
+		g_record = nullptr;
+		clearWebcamView();
+		SetEvent(g_recordStopped);
 		return false;
 	}
 	return true;
@@ -1328,6 +1526,11 @@ bool cmdRecordStart(obs_data_t *c, std::string &error)
 
 void shutdownAll()
 {
+	if (g_regionTick) {
+		obs_remove_tick_callback(updateRegion, nullptr);
+		obs_source_dec_showing(g_display);
+		g_regionTick = false;
+	}
 	if (g_privacyItem) {
 		obs_remove_tick_callback(privacyTick, nullptr);
 		obs_sceneitem_remove(g_privacyItem);
@@ -1363,8 +1566,12 @@ void shutdownAll()
 	if (g_captureCardItem)
 		obs_sceneitem_remove(g_captureCardItem);
 	obs_output_release(g_record);
+	clearWebcamView();
 	obs_output_release(g_disk);
+	if (g_replay)
+		obs_output_remove_packet_callback(g_replay, ReplayRange::packetCallback, &g_replayRange);
 	obs_output_release(g_replay);
+	g_replayRange.clear();
 	obs_encoder_release(g_video);
 	for (obs_encoder_t *encoder : g_audio)
 		obs_encoder_release(encoder);
@@ -1531,6 +1738,7 @@ bool cmdReplayWindow(obs_data_t *c, std::string &error)
 	obs_data_set_int(s, "max_size_mb", obs_data_get_int(c, "bufferMaxMb"));
 	obs_output_update(g_replay, s);
 	obs_data_release(s);
+	g_replayRange.configure(obs_data_get_int(c, "bufferSeconds"), obs_data_get_int(c, "bufferMaxMb"));
 	if (!obs_output_start(g_replay)) {
 		g_quietReplayStart = false;
 		// Reported as a stop, so the app restarts capture the way it does after any failure.
@@ -1609,6 +1817,9 @@ bool handle(const std::string &line)
 			obs_output_force_stop(g_replay);
 		else
 			error = "Only for tests";
+	} else if (cmd == "captureTargets") {
+		listChoices(reply, "monitors", "monitor_capture", "monitor_id");
+		listChoices(reply, "windows", "window_capture", "window");
 	} else if (cmd == "cameraChoices") {
 
 		listChoices(reply, "cameras", "dshow_input", "video_device_id");
@@ -1653,6 +1864,13 @@ bool handle(const std::string &line)
 			error = "Choose a webcam in Settings, under Video.";
 
 
+	} else if (cmd == "saveRange") {
+		ok = g_replay && obs_output_active(g_replay) && g_replayRange.exportTo(
+			obs_data_get_string(c, "path"), obs_data_get_int(c, "seconds"), g_video, g_audio, g_hdr, error);
+		if (ok)
+			++g_directReplaySaves;
+		if (!ok && error.empty())
+			error = "Replay buffer is not running";
 	} else if (cmd == "save") {
 		calldata_t cd;
 		calldata_init(&cd);
@@ -1684,6 +1902,10 @@ bool handle(const std::string &line)
 	} else if (cmd == "recordStop") {
 		if (g_record)
 			obs_output_stop(g_record);
+	} else if (cmd == "recordPause") {
+		ok = g_recordCanPause && g_record && obs_output_pause(g_record, obs_data_get_bool(c, "paused"));
+		if (!ok)
+			error = "The recording could not change pause state";
 	} else if (cmd == "display") {
 		const bool hasOrigin = obs_data_get_bool(c, "hasOrigin");
 		ok = !g_display || aimDisplay(hasOrigin, (int)obs_data_get_int(c, "x"), (int)obs_data_get_int(c, "y"), error);

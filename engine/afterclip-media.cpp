@@ -1,7 +1,9 @@
 // Afterclip's media helper: trims clips and makes thumbnails using the FFmpeg libraries already bundled
 // with libobs. It runs one job per process, so a bad file can never take the capture engine down.
 //   afterclip-media duration <in>             prints seconds
+//   afterclip-media chapters <in>             prints chapter starts and names
 //   afterclip-media trim <in> <out> <seconds> keeps the last N seconds, losslessly
+//   afterclip-media covers <earlier> <later>  prints whether every earlier media stream is in the later clip
 //   afterclip-media thumb <in> <out.jpg>      writes a 320px wide JPEG
 //   afterclip-media join <out> <in> <start> <end> [<in> <start> <end>...]
 //                                            joins ranges of clips losslessly. An end below 0 means the end of the file.
@@ -29,6 +31,7 @@ extern "C" {
 #include <libavutil/audio_fifo.h>
 #include <libavutil/imgutils.h>
 #include <libavutil/opt.h>
+#include <libavutil/sha.h>
 #include <libswscale/swscale.h>
 }
 #define WIN32_LEAN_AND_MEAN
@@ -36,10 +39,12 @@ extern "C" {
 #include <shellapi.h>
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <functional>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -143,6 +148,131 @@ static int cmdDuration(const std::string &path)
 	printf("%.3f\n", in->duration > 0 ? (double)in->duration / AV_TIME_BASE : 0.0);
 	fflush(stdout);
 	avformat_close_input(&in);
+	return 0;
+}
+
+static int cmdChapters(const std::string &path)
+{
+	AVFormatContext *in = openInput(path);
+	if (!in)
+		return fail("Could not read recording chapters");
+	const double origin = in->start_time == AV_NOPTS_VALUE ? 0.0 : (double)in->start_time / AV_TIME_BASE;
+	for (unsigned i = 0; i < in->nb_chapters; i++) {
+		const AVChapter *chapter = in->chapters[i];
+		const AVDictionaryEntry *entry = av_dict_get(chapter->metadata, "title", nullptr, 0);
+		std::string title = entry ? entry->value : "";
+		for (char &c : title) {
+			if (c == '\r' || c == '\n' || c == '\t')
+				c = ' ';
+		}
+		printf("%.6f\t%s\n", std::max<double>(0.0, chapter->start * av_q2d(chapter->time_base) - origin), title.c_str());
+	}
+	avformat_close_input(&in);
+	return 0;
+}
+
+using PacketHash = std::array<uint8_t, 32>;
+
+// A prefix table lets the comparison stream the later file once, even through repeated frames or silence.
+struct PacketSequence {
+	std::vector<PacketHash> packets;
+	std::vector<size_t> prefix;
+	size_t matched = 0;
+
+	void prepare()
+	{
+		prefix.resize(packets.size());
+		for (size_t i = 1; i < packets.size(); ++i) {
+			size_t previous = prefix[i - 1];
+			while (previous && packets[previous] != packets[i])
+				previous = prefix[previous - 1];
+			prefix[i] = previous + (packets[previous] == packets[i]);
+		}
+	}
+
+	void match(const PacketHash &hash)
+	{
+		while (matched && packets[matched] != hash)
+			matched = prefix[matched - 1];
+		matched += packets[matched] == hash;
+	}
+
+	bool complete() const { return matched == packets.size(); }
+};
+
+static int cmdCovers(const std::string &earlier, const std::string &later)
+{
+	auto close = [](AVFormatContext *context) { avformat_close_input(&context); };
+	auto freePacket = [](AVPacket *packet) { av_packet_free(&packet); };
+	std::unique_ptr<AVFormatContext, decltype(close)> first(openInput(earlier), close), second(openInput(later), close);
+	std::unique_ptr<AVPacket, decltype(freePacket)> packet(av_packet_alloc(), freePacket);
+	std::unique_ptr<AVSHA, decltype(&av_free)> sha(av_sha_alloc(), av_free);
+	if (!first || !second || !packet || !sha)
+		return fail("Could not compare the clips");
+	const auto streamIndexes = [](AVFormatContext *file) {
+		std::vector<unsigned> streams;
+		for (unsigned i = 0; i < file->nb_streams; ++i) {
+			const auto type = file->streams[i]->codecpar->codec_type;
+			if (type == AVMEDIA_TYPE_VIDEO || type == AVMEDIA_TYPE_AUDIO)
+				streams.push_back(i);
+		}
+		return streams;
+	};
+	const auto from = streamIndexes(first.get()), to = streamIndexes(second.get());
+	const auto compare = [&]() {
+		if (from.size() != to.size() || from.empty())
+			return false;
+		std::vector<int> firstIndex(first->nb_streams, -1), secondIndex(second->nb_streams, -1);
+		bool hasVideo = false;
+		for (size_t i = 0; i < from.size(); ++i) {
+			const auto a = first->streams[from[i]]->codecpar, b = second->streams[to[i]]->codecpar;
+			if (a->codec_type != b->codec_type || a->codec_id != b->codec_id || a->extradata_size != b->extradata_size
+			    || (a->extradata_size && memcmp(a->extradata, b->extradata, a->extradata_size)))
+				return false;
+			hasVideo |= a->codec_type == AVMEDIA_TYPE_VIDEO;
+			firstIndex[from[i]] = secondIndex[to[i]] = static_cast<int>(i);
+		}
+		if (!hasVideo)
+			return false;
+		const auto hashPacket = [&]() {
+			PacketHash hash;
+			av_sha_init(sha.get(), 256);
+			av_sha_update(sha.get(), packet->data, packet->size);
+			av_sha_final(sha.get(), hash.data());
+			return hash;
+		};
+		std::vector<PacketSequence> tracks(from.size());
+		int result;
+		while ((result = av_read_frame(first.get(), packet.get())) >= 0) {
+			if (packet->flags & AV_PKT_FLAG_CORRUPT)
+				return false;
+			const int index = firstIndex[packet->stream_index];
+			if (index >= 0)
+				tracks[index].packets.push_back(hashPacket());
+			av_packet_unref(packet.get());
+		}
+		if (result != AVERROR_EOF)
+			return false;
+		for (auto &track : tracks) {
+			if (track.packets.empty())
+				return false;
+			track.prepare();
+		}
+		size_t left = tracks.size();
+		while (av_read_frame(second.get(), packet.get()) >= 0) {
+			if (packet->flags & AV_PKT_FLAG_CORRUPT)
+				return false;
+			const int index = secondIndex[packet->stream_index];
+			if (index >= 0 && !tracks[index].complete()) {
+				tracks[index].match(hashPacket());
+				if (tracks[index].complete() && --left == 0)
+					return true;
+			}
+			av_packet_unref(packet.get());
+		}
+		return false;
+	};
+	puts(compare() ? "covered" : "uncovered");
 	return 0;
 }
 
@@ -894,17 +1024,33 @@ static int cmdProbe(const std::string &path)
 	return 0;
 }
 
-static int cmdTracks(const std::string &path)
+static int cmdTracks(const std::string &path, AVMediaType type = AVMEDIA_TYPE_AUDIO)
 {
 	AVFormatContext *in = openInput(path);
 	if (!in)
 		return fail("Could not open input");
 	int count = 0;
 	for (unsigned i = 0; i < in->nb_streams; i++)
-		count += in->streams[i]->codecpar->codec_type == AVMEDIA_TYPE_AUDIO;
+		count += in->streams[i]->codecpar->codec_type == type;
 	printf("%d\n", count);
 	fflush(stdout);
 	avformat_close_input(&in);
+	return 0;
+}
+
+static int cmdVideoRange(const std::string &path)
+{
+	AVFormatContext *input = openInput(path);
+	if (!input)
+		return fail("Could not open input");
+	const int video = av_find_best_stream(input, AVMEDIA_TYPE_VIDEO, -1, -1, nullptr, 0);
+	if (video < 0) {
+		avformat_close_input(&input);
+		return fail("No video stream");
+	}
+	const auto transfer = input->streams[video]->codecpar->color_trc;
+	puts(transfer == AVCOL_TRC_SMPTE2084 || transfer == AVCOL_TRC_ARIB_STD_B67 ? "hdr" : "sdr");
+	avformat_close_input(&input);
 	return 0;
 }
 
@@ -2197,16 +2343,24 @@ int main()
 		const std::string in = toUtf8(argv[2]);
 		if (cmd == L"duration")
 			return cmdDuration(in);
+		if (cmd == L"chapters")
+			return cmdChapters(in);
 		if (cmd == L"wave" && argc >= 4)
 			return cmdWave(in, toUtf8(argv[3]));
 		if (cmd == L"trim" && argc >= 5)
 			return cmdTrim(in, toUtf8(argv[3]), _wtof(argv[4]));
+		if (cmd == L"covers" && argc >= 4)
+			return cmdCovers(in, toUtf8(argv[3]));
 		if (cmd == L"retag" && argc >= 4)
 			return cmdRetag(in, toUtf8(argv[3]));
 		if (cmd == L"thumb" && argc >= 4)
 			return cmdThumb(in, toUtf8(argv[3]));
 		if (cmd == L"tracks")
 			return cmdTracks(in);
+		if (cmd == L"video-tracks")
+			return cmdTracks(in, AVMEDIA_TYPE_VIDEO);
+		if (cmd == L"video-range")
+			return cmdVideoRange(in);
 		if (cmd == L"probe")
 			return cmdProbe(in);
 		if (cmd == L"shrink" && argc >= 5)

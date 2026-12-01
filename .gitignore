@@ -5,6 +5,7 @@ src-tauri/gen/
 streamdeck/dist/
 *.log
 src/renderer/qrcode.js
+src/renderer/ocr-runtime/
 
 # Local tool settings
 .claude/

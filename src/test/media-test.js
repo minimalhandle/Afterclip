@@ -41,6 +41,13 @@ try {
     check(`trim ${want}s moov at the front`, fs.readFileSync(out).subarray(0, 4096).includes('moov'));
   }
 
+  const covers = (earlier, later) => run('covers', earlier, later).stdout.trim();
+  check('a longer replay covers the saved video and audio packets', covers(f('t5.mp4'), f('t10.mp4')) === 'covered');
+  check('a rolled-over replay does not cover the start of the saved clip', covers(f('t10.mp4'), f('t5.mp4')) === 'uncovered');
+  const silent = f('no-audio.mp4');
+  execFileSync(ffmpeg, ['-hide_banner', '-loglevel', 'error', '-y', '-i', f('t10.mp4'), '-an', '-c:v', 'copy', silent]);
+  check('matching video alone cannot replace a clip that has audio', covers(f('t5.mp4'), silent) === 'uncovered');
+
   // Share-ready copies: must fit, play, and keep their length.
   const noisy = f('noisy.mp4');
   execFileSync(ffmpeg, ['-hide_banner', '-loglevel', 'error', '-y', '-f', 'lavfi', '-i', 'testsrc2=s=1920x1080:r=60:d=20', '-f', 'lavfi', '-i', 'anoisesrc=d=20:a=0.3', '-f', 'lavfi', '-i', 'sine=f=880:d=20', '-map', '0:v', '-map', '1:a', '-map', '2:a', '-c:v', 'libx264', '-b:v', '20M', '-g', '60', '-bf', '2', '-c:a', 'aac', noisy]);

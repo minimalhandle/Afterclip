@@ -98,10 +98,41 @@ pub struct GameProfile {
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct CapturePreset {
+    pub name: String,
+    pub capture_card_device: String,
+    pub capture_card_audio: String,
+    pub card_resolution: String,
+    pub card_fps: i64,
+    pub card_bitrate_kbps: i64,
+    pub card_hdr: bool,
+    pub card_audio_volume: f64,
+    pub card_audio_own_track: bool,
+    pub card_pause_without_signal: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ManualTarget {
+    pub kind: String,
+    pub id: String,
+    pub name: String,
+    pub region: Option<[u32; 4]>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct Settings {
     pub buffer_seconds: i64,
     pub presets: Vec<ClipPreset>,
     pub record_hotkey: String,
+    #[serde(default)]
+    pub replay_hotkey: String,
+    #[serde(default)]
+    pub manual_target: Option<ManualTarget>,
+    #[serde(default)]
+    pub pauseable_recording: bool,
+    #[serde(default)]
+    pub isolated_webcam: bool,
     pub output_dir: String,
     pub encoder: String,
     /// low, medium, high, full or custom. The UI fills in the fields below from the first four.
@@ -246,8 +277,13 @@ pub struct Settings {
     pub free_memory_in_games: bool,
     /// Captures in HDR, as 10-bit HEVC or AV1, while Windows HDR is on for the main monitor.
     pub hdr_capture: bool,
-    /// Records a capture card, such as an Elgato 4K X, instead of this PC's screen and games.
+    /// Enables capture card recording and source switching.
     pub capture_card: bool,
+    /// The source switch selected this PC while capture card recording is enabled.
+    #[serde(default)]
+    pub record_this_pc: bool,
+    #[serde(default)]
+    pub capture_presets: Vec<CapturePreset>,
     /// The card's video device id, from the engine's list.
     pub capture_card_device: String,
     /// The card's audio device id, from the engine's list. Empty records no sound from the card.
@@ -295,6 +331,10 @@ impl Settings {
                 preset(0, "Alt+Shift+4"),
             ],
             record_hotkey: "Alt+Shift+R".into(),
+            replay_hotkey: String::new(),
+            manual_target: None,
+            pauseable_recording: false,
+            isolated_webcam: false,
             output_dir: videos_dir.join("Afterclip").to_string_lossy().into_owned(),
             encoder: "auto".into(),
             // Medium: 1080p at 20 Mbps. Light on the GPU and half the buffer's memory of High.
@@ -381,6 +421,8 @@ impl Settings {
             free_memory_in_games: true,
             hdr_capture: false,
             capture_card: false,
+            record_this_pc: false,
+            capture_presets: Vec::new(),
             capture_card_device: String::new(),
             capture_card_audio: String::new(),
             card_resolution: "2160".into(),
@@ -424,9 +466,13 @@ impl Settings {
         (changed, missing)
     }
 
+    pub fn records_card(&self) -> bool {
+        self.capture_card && !self.record_this_pc && !self.capture_card_device.is_empty()
+    }
+
     /// The capture card's video and audio devices while it's what's recorded, or None for the screen and games.
     pub fn card(&self) -> Option<(&str, &str)> {
-        (self.capture_card && !self.capture_card_device.is_empty() && !self.test_pattern)
+        (self.records_card() && !self.test_pattern)
             .then_some((self.capture_card_device.as_str(), self.capture_card_audio.as_str()))
     }
 
@@ -451,7 +497,7 @@ impl Settings {
 
     /// Whether the buffer stops while no game is open. A capture card's games run on another device, so it never does.
     pub fn pauses_without_game(&self) -> bool {
-        self.buffer_only_in_games && self.card().is_none()
+        self.buffer_only_in_games && self.card().is_none() && self.manual_target.is_none()
     }
 
     /// The webcam's place on the picture, in a 16:9 box with a small margin, or None with no webcam chosen.
@@ -594,6 +640,24 @@ impl Settings {
         }
         self.card_bitrate_kbps = self.card_bitrate_kbps.clamp(2000, 150000);
         self.card_audio_volume = self.card_audio_volume.clamp(0.0, 2.0);
+        self.manual_target = self.manual_target.filter(|target| {
+            !target.id.is_empty() && match (target.kind.as_str(), target.region) {
+                ("monitor" | "window", None) => true,
+                ("monitor", Some([x, y, w, h])) => w > 0 && h > 0 && x.saturating_add(w) <= 16384 && y.saturating_add(h) <= 16384,
+                _ => false,
+            }
+        });
+        let mut preset_names = std::collections::HashSet::new();
+        self.capture_presets.retain_mut(|preset| {
+            preset.name = preset.name.trim().chars().filter(|c| !c.is_control()).take(48).collect::<String>().trim().into();
+            !preset.name.is_empty() && !preset.capture_card_device.is_empty()
+                && ["2160", "1440", "1080", "720"].contains(&preset.card_resolution.as_str())
+                && [30, 60, 120].contains(&preset.card_fps)
+                && (2000..=150000).contains(&preset.card_bitrate_kbps)
+                && (0.0..=2.0).contains(&preset.card_audio_volume)
+                && preset_names.insert(preset.name.to_lowercase())
+        });
+        self.capture_presets.truncate(24);
         self.low_space_warn_gb = self.low_space_warn_gb.max(0.0);
         if !["top-right", "top-left", "bottom-right", "bottom-left"].contains(&self.toast_corner.as_str()) {
             self.toast_corner = "top-right".into();
@@ -626,45 +690,44 @@ impl Settings {
 
     /// Loads a file over the defaults, so settings added in later versions get a value.
     pub fn load(file: &Path, defaults: Settings) -> Settings {
-        let merged = fs::read_to_string(file).ok().and_then(|text| {
-            let saved: serde_json::Value = serde_json::from_str(&text).ok()?;
-            let mut base = serde_json::to_value(&defaults).ok()?;
-            base.as_object_mut()?.extend(saved.as_object()?.clone());
-            let mut settings = serde_json::from_value::<Settings>(base).ok()?;
-            // Someone upgrading with the microphone turned off must not have it switched on.
-            if saved.get("audioSources").is_none() && !settings.capture_mic {
-                settings.audio_sources.retain(|s| s.kind != "input");
-            }
-            // Someone upgrading already chose their own values, so they're shown as custom, not changed.
-            if saved.get("quality").is_none() {
-                settings.quality = "custom".into();
-            }
-            // Settings from before these existed keep producing exactly the same video.
-            if saved.get("resolution").is_none() {
-                let native = settings.width == defaults.width && settings.height == defaults.height;
-                settings.resolution = if native { "native" } else { "custom" }.into();
-            }
-            if saved.get("frameRate").is_none() {
-                settings.frame_rate = match settings.fps { 60 => "60", 120 => "120", _ => "custom" }.into();
-            }
-            // The card's HDR used to follow the HDR switch.
-            if saved.get("cardHdr").is_none() {
-                settings.card_hdr = settings.hdr_capture;
-            }
-            if saved.get("encoderPreset").is_none() && settings.quality == "full" {
-                settings.encoder_preset = "p5".into();
-                settings.multipass = true;
-            }
-            Some(settings)
-        });
-        merged.unwrap_or(defaults).sanitized()
+        crate::json_file::read(file, |bytes| Self::load_saved(bytes, &defaults))
+            .unwrap_or(defaults).sanitized()
+    }
+
+    fn load_saved(bytes: &[u8], defaults: &Settings) -> Option<Self> {
+        let saved: serde_json::Value = serde_json::from_slice(bytes).ok()?;
+        let mut base = serde_json::to_value(defaults).ok()?;
+        base.as_object_mut()?.extend(saved.as_object()?.clone());
+        let mut settings = serde_json::from_value::<Settings>(base).ok()?;
+        // Someone upgrading with the microphone turned off must not have it switched on.
+        if saved.get("audioSources").is_none() && !settings.capture_mic {
+            settings.audio_sources.retain(|s| s.kind != "input");
+        }
+        // Someone upgrading already chose their own values, so they're shown as custom, not changed.
+        if saved.get("quality").is_none() {
+            settings.quality = "custom".into();
+        }
+        // Settings from before these existed keep producing exactly the same video.
+        if saved.get("resolution").is_none() {
+            let native = settings.width == defaults.width && settings.height == defaults.height;
+            settings.resolution = if native { "native" } else { "custom" }.into();
+        }
+        if saved.get("frameRate").is_none() {
+            settings.frame_rate = match settings.fps { 60 => "60", 120 => "120", _ => "custom" }.into();
+        }
+        // The card's HDR used to follow the HDR switch.
+        if saved.get("cardHdr").is_none() {
+            settings.card_hdr = settings.hdr_capture;
+        }
+        if saved.get("encoderPreset").is_none() && settings.quality == "full" {
+            settings.encoder_preset = "p5".into();
+            settings.multipass = true;
+        }
+        Some(settings)
     }
 
     pub fn save(&self, file: &Path) -> std::io::Result<()> {
-        if let Some(dir) = file.parent() {
-            fs::create_dir_all(dir)?;
-        }
-        fs::write(file, serde_json::to_string_pretty(self)?)
+        crate::json_file::write(file, self, |bytes| Self::load_saved(bytes, self).is_some())
     }
 
     /// Settings the engine only reads at start, so changing one restarts it and empties the buffer.
@@ -687,6 +750,8 @@ impl Settings {
             || self.game_audio != other.game_audio
             || self.game_audio_own_track != other.game_audio_own_track
             || self.test_pattern != other.test_pattern
+            || self.manual_target != other.manual_target
+            || self.isolated_webcam != other.isolated_webcam
             || self.game_profiles.iter().any(|profile| profile.capture_privacy) != other.game_profiles.iter().any(|profile| profile.capture_privacy)
             || self.card() != other.card()
             || self.card_track() != other.card_track()
@@ -772,11 +837,16 @@ mod tests {
     fn a_capture_card_uses_its_own_video_settings() {
         let pc = Settings { width: 2560, height: 1440, fps: 165, bitrate_kbps: 40000, ..sample() };
         assert_eq!(pc.clone().with_card(), pc, "without a card, the PC's settings are used");
-        let card = Settings { capture_card: true, capture_card_device: "Elgato 4K X:path".into(), ..pc.clone() }.with_card();
+        let enabled = Settings { capture_card: true, capture_card_device: "Elgato 4K X:path".into(), ..pc.clone() };
+        let card = enabled.clone().with_card();
         assert_eq!((card.width, card.height, card.fps, card.bitrate_kbps), (3840, 2160, 60, 60000), "bigger than the monitor");
         let card = Settings { card_resolution: "1440".into(), card_fps: 120, ..card }.with_card();
         assert_eq!((card.width, card.height, card.fps), (2560, 1440, 120));
         assert!(pc.needs_engine_restart(&card), "switching to the card restarts capture");
+        let switched_to_pc = Settings { record_this_pc: true, ..enabled }.with_card();
+        assert!(switched_to_pc.capture_card && switched_to_pc.card().is_none());
+        assert!(!pc.needs_engine_restart(&switched_to_pc), "the PC uses the same capture settings");
+        assert!(card.needs_engine_restart(&switched_to_pc), "switching back restarts capture");
         assert!(!card.game_audio, "no game on this PC to follow");
         let tracked = Settings { capture_card_audio: "Elgato 4K X (Elgato 4K X):".into(), card_audio_own_track: true, ..card.clone() };
         assert_eq!(tracked.track_names().last().map(String::as_str), Some("Capture card"));

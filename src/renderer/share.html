@@ -28,6 +28,13 @@
       <button id="trim-end" class="trim-handle" role="slider" aria-label="End of the part to keep"></button>
     </div>
     <div class="trim-times"><span id="trim-from"></span><span id="trim-length" class="trim-length"></span><span id="trim-to"></span></div>
+    <div class="row wrap trim-options">
+      <label title="Re-encodes the video at the selected cut points"><input id="share-precise" type="checkbox"> Precise trim</label>
+      <div id="share-exact-times" class="row wrap" hidden>
+        <label>Start (s) <input id="share-exact-start" type="number" min="0" step="0.001"></label>
+        <label>End (s) <input id="share-exact-end" type="number" min="0" step="0.001"></label>
+      </div>
+    </div>
     <div id="share-tracks" class="share-tracks" hidden>
       <div class="setting-name">Audio in copies</div>
       <div id="share-track-list" class="share-track-list"></div>
@@ -49,7 +56,11 @@
       <button id="show-angles" class="small">Sync angles</button>
       <button id="show-edits" class="small">Privacy edits</button>
       <button id="show-bookmarks" class="small" hidden>Bookmarks</button>
+      <button id="show-highlights" class="small" hidden>Marker highlights</button>
+      <button id="export-webcam" class="small" hidden>Export webcam video</button>
       <button id="show-phone" class="small">Send to phone</button>
+      <button id="share-load-draft" class="small">Load draft</button>
+      <button id="share-save-draft" class="small">Save draft</button>
     </div>
     <div id="recipes" class="share-option row wrap" hidden>
       <select id="recipe-list" aria-label="Saved share recipe"></select>
@@ -102,6 +113,15 @@
         <button id="bookmark-load" class="small">Load bookmarks</button>
       </div>
       <div id="bookmark-results" class="bookmark-lines"></div>
+    </div>
+    <div id="highlights" class="share-option" hidden>
+      <div id="highlight-markers" class="bookmark-lines"></div>
+      <div class="row wrap">
+        <label>Before <input id="highlight-before" type="number" min="0" max="120" step="0.5" value="10"> s</label>
+        <label>After <input id="highlight-after" type="number" min="0" max="120" step="0.5" value="10"> s</label>
+        <select id="highlight-recipe" aria-label="Share recipe for highlights"></select>
+        <button id="highlight-export" class="small primary" disabled>Export selected</button>
+      </div>
     </div>
     <div id="phone" class="share-option row wrap" hidden>
       <button id="phone-start" class="small primary">Create phone link</button>

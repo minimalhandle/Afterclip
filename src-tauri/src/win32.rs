@@ -990,3 +990,13 @@ mod hdr_tests {
         assert!(free > 0 && free <= total);
     }
 }
+/// Moves a file within its volume, leaving an existing destination intact.
+pub(crate) fn move_without_replace(source: &std::path::Path, destination: &std::path::Path) -> std::io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows::core::PCWSTR;
+    use windows::Win32::Storage::FileSystem::{MoveFileExW, MOVE_FILE_FLAGS};
+    let wide = |path: &std::path::Path| path.as_os_str().encode_wide().chain(Some(0)).collect::<Vec<_>>();
+    let (source, destination) = (wide(source), wide(destination));
+    unsafe { MoveFileExW(PCWSTR(source.as_ptr()), PCWSTR(destination.as_ptr()), MOVE_FILE_FLAGS(0)) }
+        .map_err(|error| std::io::Error::from_raw_os_error(error.code().0 & 0xffff))
+}

@@ -1,6 +1,6 @@
 [package]
 name = "afterclip"
-version = "1.7.0"
+version = "1.8.0"
 edition = "2021"
 license = "GPL-2.0-or-later"
 description = "Clip game moments with hotkeys or Stream Deck"
@@ -56,6 +56,7 @@ windows = { version = "0.62", features = [
   "Win32_UI_Shell",
   "Win32_UI_WindowsAndMessaging",
 ] }
+notify = "8.2.0"
 
 [profile.release]
 codegen-units = 1

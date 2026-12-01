@@ -1,9 +1,11 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "Afterclip",
-  "version": "1.7.0",
+  "version": "1.8.0",
   "identifier": "app.afterclip.clips",
   "build": {
+    "beforeBuildCommand": "node scripts/prepare-ocr.js",
+    "beforeDevCommand": "node scripts/prepare-ocr.js",
     "frontendDist": "../src/renderer"
   },
   "app": {

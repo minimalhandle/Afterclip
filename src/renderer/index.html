@@ -2,7 +2,7 @@
 <html lang="en">
 <head>
 <meta charset="utf-8">
-<meta http-equiv="Content-Security-Policy" content="default-src 'self'; style-src 'self'; script-src 'self'; img-src 'self' data:; connect-src ipc: http://ipc.localhost">
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; style-src 'self'; script-src 'self' 'wasm-unsafe-eval'; worker-src 'self'; img-src 'self' data:; connect-src 'self' ipc: http://ipc.localhost">
 <title>Afterclip</title>
 <link rel="stylesheet" href="style.css">
 </head>
@@ -85,7 +85,16 @@
           <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 8h3l2-3h6l2 3h3a1 1 0 0 1 1 1v9a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1V9a1 1 0 0 1 1-1z"/><circle cx="12" cy="13" r="3.5"/></svg>
         </button>
         <button id="record" class="record-toggle">Record</button>
+        <button id="record-pause" class="small" hidden>Pause</button>
       </div>
+    </div>
+    <div id="capture-source" class="capture-source" hidden>
+      <select id="switch-replay" aria-label="Replay to save before switching sources">
+        <option value="">Switch only</option>
+        <option value="30">Save last 30s</option>
+        <option value="0">Save whole buffer</option>
+      </select>
+      <button id="switch-capture-source" class="small" type="button">Record this PC instead</button>
     </div>
     <div class="buffer-line">
       <div id="buffer-time" class="buffer-time">0:00</div>
@@ -112,6 +121,7 @@
   <footer class="save">
     <div id="lengths" class="lengths" role="radiogroup" aria-label="Clip length"></div>
     <button id="save-clip" class="save-button">Save clip</button>
+    <button id="instant-replay" class="small" disabled>Watch instant replay</button>
     <div id="hint" class="hint"></div>
   </footer>
 
@@ -150,6 +160,11 @@
   <div id="banner" class="banner" hidden></div>
   <ul id="media" class="media"></ul>
   <p id="empty" class="empty" hidden></p>
+  <nav id="library-page" class="row page-controls" aria-label="Library pages" hidden>
+    <button id="library-prev" class="small">Previous</button>
+    <span id="library-range" class="note" aria-live="polite"></span>
+    <button id="library-next" class="small">Next</button>
+  </nav>
   <div id="selection" class="selection" hidden>
     <span id="selection-count"></span>
     <button id="merge-selected" class="small primary">Open in editor</button>
@@ -289,10 +304,37 @@
     </div>
     <p id="quality-note" class="note"></p>
     <div class="card">
+      <div class="card-title">PC capture target</div>
+      <div class="row wrap">
+        <select id="manual-kind" aria-label="Capture target type"><option value="">Follow the active game</option><option value="monitor">Monitor</option><option value="window">Window</option><option value="region">Screen region</option></select>
+        <select id="manual-device" aria-label="Capture target" hidden></select>
+        <button id="manual-refresh" class="small" hidden>Refresh targets</button>
+      </div>
+      <div id="manual-region" class="row wrap" hidden>
+        <label>Left <input id="manual-x" type="number" min="0" value="0"></label>
+        <label>Top <input id="manual-y" type="number" min="0" value="0"></label>
+        <label>Width <input id="manual-w" type="number" min="1" value="1280"></label>
+        <label>Height <input id="manual-h" type="number" min="1" value="720"></label>
+        <p class="note">Pixels from the monitor’s top-left corner.</p>
+      </div>
+      <button id="manual-apply" class="small">Apply capture target</button>
+      <p class="note">Changing the target clears the replay buffer.</p>
+    </div>
+    <div class="card">
       <div class="card-title">Capture card</div>
       <div class="setting">
-        <div class="setting-text"><div class="setting-name">Record a capture card</div><div class="setting-desc">Records a capture card, such as an Elgato 4K X, instead of this PC's screen and games, for a console or a second PC. Clips, recordings, screenshots and markers work as usual, with your mic and other sources mixed in, and the buffer runs all the time. Close the card in other apps, such as OBS, first. It uses its own resolution, frame rate and quality below, not your monitor's, so your settings for PC games stay as they are. If your console sends HDR, say so below. Switching restarts capture, which clears the buffer.</div></div>
+        <div class="setting-text"><div class="setting-name">Record a capture card</div><div class="setting-desc">Record a console or second PC through a capture card, such as an Elgato 4K X. The home panel lets you switch between this PC and the card while this setting is on. Switching restarts capture and clears the buffer. Clips, recordings, screenshots and markers work as usual, with your mic and other sources mixed in. The card has its own resolution, frame rate and quality below. Close the card in other apps, such as OBS, first.</div></div>
         <input id="captureCard" class="switch" type="checkbox" aria-label="Record a capture card">
+      </div>
+      <div class="setting">
+        <div class="setting-text"><div class="setting-name">Capture presets</div><div class="setting-desc">Save and recall a card, video mode and audio setup for each console or input.</div></div>
+      </div>
+      <div class="row wrap">
+        <select id="capture-preset" aria-label="Saved capture preset"></select>
+        <button id="capture-preset-load" class="small">Apply preset</button>
+        <button id="capture-preset-remove" class="small">Remove</button>
+        <input id="capture-preset-name" type="text" maxlength="48" placeholder="Preset name" aria-label="Capture preset name">
+        <button id="capture-preset-save" class="small">Save current settings</button>
       </div>
       <div class="setting">
         <div class="setting-text"><div class="setting-name">Card</div></div>
@@ -393,6 +435,14 @@
         <input id="cameraEnabled" class="switch" type="checkbox" aria-label="Show your webcam">
       </div>
       <div class="setting">
+        <div class="setting-text"><div class="setting-name">Record webcam separately</div><div class="setting-desc">Keep gameplay clean and store the enabled webcam as a second video track in full recordings.</div></div>
+        <input id="isolatedWebcam" class="switch" type="checkbox" aria-label="Record webcam separately">
+      </div>
+      <div class="setting">
+        <div class="setting-text"><div class="setting-name">Enable recording pause</div><div class="setting-desc">Use a separate recording encoder so the replay buffer keeps running during pauses.</div></div>
+        <input id="pauseableRecording" class="switch" type="checkbox" aria-label="Enable recording pause">
+      </div>
+      <div class="setting">
         <div class="setting-text"><div class="setting-name">Camera</div></div>
         <select id="cameraDevice" aria-label="Camera"></select>
       </div>
@@ -486,6 +536,10 @@
       <div class="setting">
         <div class="setting-text"><div class="setting-name">Record</div><div class="setting-desc">Start or stop a full recording.</div></div>
         <input id="recordHotkey" readonly aria-label="Record hotkey" class="key-field">
+      </div>
+      <div class="setting">
+        <div class="setting-text"><div class="setting-name">Watch instant replay</div></div>
+        <input id="replayHotkey" readonly aria-label="Instant replay hotkey" class="key-field">
       </div>
       <div class="setting">
         <div class="setting-text"><div class="setting-name">Mute mic</div><div class="setting-desc">Mute your mic in clips.</div></div>
@@ -740,6 +794,7 @@
 
 </div>
 <script src="bridge.js"></script>
+<script src="screenshot-search.js"></script>
 <script src="app.js"></script>
 </body>
 </html>

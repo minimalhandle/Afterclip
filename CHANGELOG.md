@@ -3,6 +3,15 @@
 Afterclip shows the section for its own version after an update, and the release script puts it in the
 update itself. Each version starts with `## ` and its number. Lines that start with `- ` show as a list.
 
+## 1.8.0
+
+- Quick second presses keep both clips if the later save cannot cover all the earlier footage and audio.
+- Settings and library metadata use atomic saves and can recover from a last-known-good copy.
+- The library searches all saved footage and shows a page at a time. The editor can search all videos too.
+- The editor and Edit and share have an optional precise trim that re-encodes at the chosen cut points.
+- Save and reopen a timeline draft or a draft for an individual clip, including its trim, layout and privacy edits.
+- Windows CI runs the native media tests against generated footage.
+
 ## 1.7.0
 
 - Press twice for a longer clip: pressing a clip key again within 10 seconds saves one clip from the first press to the second, instead of two that show the same moment. The shorter clip goes to the Recycle Bin, and the longer one keeps its star and tags. Turn it off in Settings > Video.

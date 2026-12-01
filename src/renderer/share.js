@@ -7,7 +7,11 @@ const clock = (s) => {
   return Math.floor(tenths / 600) + ':' + (tenths % 600 / 10).toFixed(1).padStart(4, '0');
 };
 let clip, duration = 0, start = 0, end = 0, request = 0, busy = false;
-const hasTrim = () => start > 0.05 || end < duration - 0.05;
+const preciseTrim = () => $('share-precise').checked;
+const hasTrim = () => {
+  const tolerance = preciseTrim() ? 0.0005 : 0.05;
+  return start > tolerance || end < duration - tolerance;
+};
 const percent = (s) => (duration ? Math.min(100, s / duration * 100) : 0) + '%';
 
 function note(message, warn = false) {
@@ -17,7 +21,9 @@ function note(message, warn = false) {
 
 function renderActions() {
   $('share-trim').disabled = busy || !hasTrim();
-  for (const id of ['share-compress', 'share-vertical', 'share-upload', 'share-discord', 'share-vertical-discord']) $(id).disabled = busy;
+  for (const id of ['share-compress', 'share-vertical', 'share-upload', 'share-discord', 'share-vertical-discord', 'share-save-draft', 'share-load-draft']) $(id).disabled = busy;
+  $('highlight-export').disabled = busy || !$('highlight-markers').querySelector('input:checked');
+  $('export-webcam').disabled = busy;
 }
 
 function renderPlayhead() {
@@ -25,7 +31,10 @@ function renderPlayhead() {
 }
 
 function renderTrim() {
+  $('share-exact-times').hidden = !preciseTrim();
   for (const [side, time] of [['start', start], ['end', end]]) {
+    $('share-exact-' + side).value = Number(time.toFixed(3));
+    $('share-exact-' + side).max = duration;
     const handle = $('trim-' + side);
     handle.style.left = percent(time);
     handle.setAttribute('aria-valuemin', '0');
@@ -49,7 +58,8 @@ function seek(time) {
 }
 
 function moveHandle(side, time) {
-  const minimum = Math.min(duration, 0.5);
+  if (!Number.isFinite(time)) return;
+  const minimum = Math.min(duration, preciseTrim() ? 0.001 : 0.5);
   if (side === 'start') start = Math.max(0, Math.min(time, end - minimum));
   else end = Math.min(duration, Math.max(time, start + minimum));
   video.pause();
@@ -68,6 +78,12 @@ async function loadClip() {
     const source = await api.invoke('share-source');
     if (generation !== request) return;
     clip = source;
+    $('export-webcam').hidden = true;
+    if (source.isRecording) {
+      api.invoke('share-video-tracks', clip.file).then((count) => {
+        if (generation === request) $('export-webcam').hidden = count < 2;
+      }).catch(() => undefined);
+    }
     $('share-name').textContent = clip.name;
     $('share-name').title = clip.name;
     $('trim-strip').style.backgroundImage = '';
@@ -83,6 +99,7 @@ async function loadClip() {
     if (!(length > 0)) throw new Error("Couldn't read the clip length.");
     duration = end = length;
     start = 0;
+    $('share-precise').checked = false;
     $('share-tracks').hidden = tracks < 2;
     $('share-track-list').replaceChildren(...Array.from({ length: tracks }, (_, i) => {
       const label = document.createElement('label');
@@ -110,7 +127,7 @@ async function runShare(action, working, success, recipe) {
   const tracks = [...$('share-track-list').querySelectorAll('input:checked')].map((box) => Number(box.value));
   if (!recipe && action !== 'trim' && !$('share-tracks').hidden && !tracks.length) return note('Tick at least one audio track.', true);
   if (action.endsWith('discord') && !clip.channels.length) return note('Add a Discord channel in Settings → Clips and sharing.', true);
-  const payload = { file: clip.file, action, tracks, webhook: Number($('share-webhook').value || 0) };
+  const payload = { file: clip.file, action, tracks, webhook: Number($('share-webhook').value || 0), precise: preciseTrim() };
   if (recipe) payload.recipe = recipe;
   if (action.startsWith('vertical') && activeLayout) payload.layout = activeLayout;
   if (hasTrim()) Object.assign(payload, { start, end });
@@ -156,6 +173,7 @@ bar.addEventListener('pointermove', (event) => {
 });
 bar.addEventListener('lostpointercapture', () => { dragging = null; });
 for (const side of ['start', 'end']) {
+  $('share-exact-' + side).onchange = (event) => moveHandle(side, event.target.valueAsNumber);
   $('trim-' + side).addEventListener('keydown', (event) => {
     const step = event.shiftKey ? 5 : 0.1;
     const time = side === 'start' ? start : end;
@@ -165,6 +183,7 @@ for (const side of ['start', 'end']) {
     moveHandle(side, target);
   });
 }
+$('share-precise').onchange = renderTrim;
 video.addEventListener('timeupdate', renderPlayhead);
 video.addEventListener('seeked', renderPlayhead);
 video.addEventListener('error', () => {
