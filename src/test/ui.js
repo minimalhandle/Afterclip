@@ -780,6 +780,8 @@ async function main() {
     const pickerTitle = `Picker Test ${process.pid}`;
     const pickerWindow = spawn('powershell', ['-NoProfile', '-Command', `Add-Type -AssemblyName System.Windows.Forms; $f = New-Object Windows.Forms.Form; $f.Text = '${pickerTitle}'; $f.ShowDialog()`], { windowsHide: false, stdio: 'ignore' });
     try {
+      // The picker fills in when it opens, and only refreshes while the panel has focus, which the new window takes.
+      await waitFor(() => powershell(`@(Get-Process | Where-Object MainWindowTitle -eq '${pickerTitle}').Count`) === '1', 15000, 'the test window to open');
       await panel.eval("document.getElementById('open-settings').click(); document.querySelector('[data-pane=\"games\"]').click()");
       const pickerRow = `[...document.querySelectorAll('#game-picker .picker-row')].find((r) => r.textContent.includes(${JSON.stringify(pickerTitle)}))`;
       await waitFor(() => panel.eval(`!!${pickerRow}`), 15000, 'the open window in the picker');
@@ -1108,13 +1110,16 @@ foreach ($i in 1..10) { [void][N.M]::SetCursorPos(${from.x} + (250 - ${from.x}) 
     check('the frame is not left behind in staging', !fs.readdirSync(path.join(output, '.staging')).some((n) => n.endsWith('.nv12')));
     check('the screenshot route saves one too', /\.png$/.test((await (await api.call('/screenshot', 'POST')).json()).file ?? ''));
     await panel.eval("document.querySelector('.tab[data-kind=screenshot]').click()");
-    await waitFor(() => panel.eval("document.querySelectorAll('#media .item').length >= 1 && !!document.querySelector('#media .item img').getAttribute('src')"), 10000, 'the screenshot in its tab');
+    // The tab loads its page in the background, so wait until the rows really are screenshots, which open rather than play.
+    const firstRowIs = (verb) => `(document.querySelector('#media .item .thumb')?.getAttribute('aria-label') ?? '').startsWith('${verb} ') && !!document.querySelector('#media .item img').getAttribute('src')`;
+    await waitFor(() => panel.eval(firstRowIs('Open')), 10000, 'the screenshot in its tab');
     check('screenshots have their own tab, with thumbnails', true);
     check('a screenshot shows no video length', await panel.eval("document.querySelector('#media .item .length').hidden"));
     await panel.eval("document.querySelector('#media .item .more').click()");
     const shotMenu = await panel.eval("[...document.querySelectorAll('.menu button')].map((b) => b.textContent).join()");
     check('a screenshot has no video actions', shotMenu === 'Rename,Tags,Show in folder,Delete', shotMenu);
     await panel.eval("document.body.click(); document.querySelector('.tab[data-kind=clip]').click()");
+    await waitFor(() => panel.eval(firstRowIs('Play')), 10000, 'the clips tab again');
 
     // A vertical copy, chosen from Edit and share.
     const beforeVertical = new Set(fs.readdirSync(clips));
@@ -1429,13 +1434,14 @@ foreach ($i in 1..10) { [void][N.M]::SetCursorPos(${from.x} + (250 - ${from.x}) 
     check('the webcam key switches it off without restarting capture', switchedOff.cameraOn === false && /Webcam off/.test(engineLogNow().slice(camLog)) && !/Replay Buffer': stopping/.test(engineLogNow().slice(camLog)) && (await api.status()).buffering);
     await waitFor(() => panel.eval("document.getElementById('cameraEnabled').checked === false"), 3000, 'the panel to follow the webcam key');
     check('the panel follows the webcam key', !savedSettings().cameraEnabled);
-    await sleep(3000);
+    // As below: the 2s clip can start up to a second earlier, at the keyframe before.
+    await sleep(4500);
     const camCorner = [canvas.width - margin - camWidth / 2, canvas.height - margin - camHeight / 2];
     const noCam = await api.clip(2);
     check('with the webcam off, the corner is the game', isCard(at(noCam.file, ...camCorner)), [...at(noCam.file, ...camCorner)].join());
     check('and no webcam place is remembered for that clip', !JSON.parse(fs.readFileSync(path.join(session.home, 'userData', 'library.json'), 'utf8')).cameras?.[path.basename(noCam.file)]);
     await api.call('/camera/toggle', 'POST');
-    await sleep(3000);
+    await sleep(4500); // a 2s clip can start a second earlier, at the keyframe before
     const camBack = await api.clip(2);
     check('switching it on again brings the webcam back', isCam(at(camBack.file, ...camCorner)) && (await api.status()).cameraOn, [...at(camBack.file, ...camCorner)].join());
     await api.call('/camera/toggle', 'POST');
@@ -1481,7 +1487,8 @@ foreach ($i in 1..10) { [void][N.M]::SetCursorPos(${from.x} + (250 - ${from.x}) 
     const tallShot = (await (await api.call('/screenshot', 'POST')).json()).file;
     check('screenshots are vertical too', sizeOf(tallShot).join('x') === '404x720', sizeOf(tallShot).join('x'));
     await api.call('/camera/toggle', 'POST');
-    await sleep(3000);
+    // A 2s clip starts at the keyframe before, up to a second earlier, so it must all come after the change.
+    await sleep(4500);
     const noCamTall = await api.clip(2);
     check('with the webcam off, the game fills the whole picture, without a restart', isCard(at(noCamTall.file, 200, 40)) && (await api.status()).buffering, [...at(noCamTall.file, 200, 40)].join());
     const alreadyTall = await panel.eval(`window.afterclip.invoke('share-clip', ${JSON.stringify({ file: noCamTall.file, action: 'vertical' })}).then(() => 'made', (e) => e.message)`);

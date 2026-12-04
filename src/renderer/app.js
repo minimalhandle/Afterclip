@@ -1389,7 +1389,8 @@ const sizeFromMb = (mb) => (mb >= 1024 ? `${(mb / 1024).toFixed(1)} GB` : `${mb}
 
 async function pollStats() {
   const s = await api.invoke('stats').catch(() => null);
-  if (!s) return;
+  // An answer can come back without its numbers while capture restarts. The next look fills them in.
+  if (!s || !Number.isFinite(s.cpu)) return;
   // Judged on frames since the last look, so one old hiccup doesn't warn forever.
   const previous = lastStats ?? s;
   const share = (bad, total) => (total > 0 ? (bad / total) * 100 : 0);
@@ -1811,12 +1812,16 @@ async function renderGamePicker() {
   ] : [empty]));
 }
 let gamePickerTimer = null;
+let gamePickerShown = false;
 
+/** The picker fills in as soon as it's opened, then keeps refreshing only while the panel has focus. */
 function updateGamePickerPolling() {
-  const wanted = currentPane === 'games' && !$('settings').hidden && !document.hidden && document.hasFocus();
+  const shown = currentPane === 'games' && !$('settings').hidden;
+  if (shown && !gamePickerShown) renderGamePicker();
+  gamePickerShown = shown;
+  const wanted = shown && !document.hidden && document.hasFocus();
   if (wanted && !gamePickerTimer) {
     gamePickerTimer = setInterval(renderGamePicker, 3000);
-    renderGamePicker();
   } else if (!wanted && gamePickerTimer) {
     clearInterval(gamePickerTimer);
     gamePickerTimer = null;

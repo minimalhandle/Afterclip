@@ -420,3 +420,7 @@ kbd { padding: 1px 6px; border-radius: 5px; background: var(--surface-2); font: 
 
 /* Editor waveform */
 .trim-wave { position: absolute; inset: 0; width: 100%; height: 100%; color: color-mix(in srgb, var(--accent-text) 55%, transparent); pointer-events: none; }
+/* Instant replay and the hotkey hint share a line, so five clips still fit below them. */
+.save { grid-template-columns: auto minmax(0, 1fr); align-items: center; gap: 5px; }
+.save > .lengths, .save > .save-button { grid-column: 1 / -1; }
+.save > #hint { text-align: right; }
