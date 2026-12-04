@@ -51,6 +51,29 @@ if ($r.L -le $s.Left -and $r.T -le $s.Top -and $r.R -ge $s.Right -and $r.B -ge $
   }
 }
 
+/** After a failed check on GitHub, where nothing else is left to look at: the app's logs and every video it
+ * wrote, with sizes and times. */
+function printSession(home) {
+  const files = [];
+  const look = (folder) => {
+    for (const entry of fs.readdirSync(folder, { withFileTypes: true })) {
+      const where = path.join(folder, entry.name);
+      if (entry.isDirectory()) look(where);
+      else files.push(where);
+    }
+  };
+  look(home);
+  console.log('--- files the test copy wrote ---');
+  for (const file of files) {
+    const stat = fs.statSync(file);
+    console.log(`${path.relative(home, file)}  ${stat.size} bytes  modified ${stat.mtime.toISOString()}`);
+  }
+  for (const log of files.filter((file) => file.endsWith('.log'))) {
+    console.log(`--- ${path.relative(home, log)} ---
+${fs.readFileSync(log, 'utf8').slice(-12000).trim()}`);
+  }
+}
+
 /** Prints what a test copy of Afterclip said before it failed to start, which is all there is to go on in CI. */
 function explainFailedStart(home, exited, printed) {
   console.error(`Afterclip didn't start. ${exited === null ? 'It was still running.' : `It exited with ${exited}.`}`);
@@ -120,6 +143,7 @@ async function startApp(settings) {
   await waitFor(async () => (await api.status()).buffering, 30000, 'buffer to start');
 
   const stop = async () => {
+    if (process.env.CI && failures.length) printSession(home);
     // A forced kill closes the engine's pipes, which is the case that must never strand it.
     try { execFileSync('taskkill', ['/PID', String(app.pid), '/T', '/F'], { stdio: 'ignore' }); } catch { /* already gone */ }
     await sleep(1500);
