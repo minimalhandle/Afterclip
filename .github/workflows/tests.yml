@@ -118,6 +118,13 @@ jobs:
       - name: Build the app
         working-directory: src-tauri
         run: cargo build --release --locked
+      # The tests run as administrator here. Afterclip only accepts a test copy like that when the admin prompt
+      # (UAC) is off, as it is on GitHub's machines, so say so plainly if that ever changes.
+      - name: Check the admin prompt is off
+        shell: pwsh
+        run: |
+          $lua = (Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System').EnableLUA
+          if ($lua -ne 0) { throw "UAC is on (EnableLUA=$lua), so an elevated Afterclip won't run as a test copy." }
       - name: End-to-end
         run: npm run test:e2e
       - name: Buffer on disk

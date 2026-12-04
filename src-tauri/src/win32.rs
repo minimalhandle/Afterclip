@@ -341,6 +341,13 @@ pub fn is_self_elevated() -> bool {
     token_elevated(unsafe { GetCurrentProcess() }) == Some(true)
 }
 
+/// Whether Windows asks before a program runs as administrator (UAC). Counted as on unless it's plainly off.
+pub fn admin_prompt_enabled() -> bool {
+    let policies = winreg::RegKey::predef(winreg::enums::HKEY_LOCAL_MACHINE)
+        .open_subkey(r"SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System");
+    policies.and_then(|key| key.get_value::<u32, _>("EnableLUA")).map_or(true, |on| on != 0)
+}
+
 fn blocked_by_elevation(pid: u32) -> bool {
     unsafe {
         let Ok(handle) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else {

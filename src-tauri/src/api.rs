@@ -19,9 +19,12 @@ const BIND_TRIES: u32 = 15;
 const BIND_RETRY: Duration = Duration::from_millis(200);
 
 /// True for a copy started by the tests, which must not touch a real running copy.
-/// Never while elevated: these variables redirect files and open a debug port, and anything can set them.
+/// Never while elevated with the admin prompt on: these variables redirect files and open a debug port, and an
+/// unelevated program can set them for the elevated copy. With the prompt off, as on GitHub's test machines,
+/// every program already runs as administrator, so the variables give nothing away.
 pub fn is_test_instance() -> bool {
-    std::env::var_os("AFTERCLIP_HOME").is_some() && !crate::win32::is_self_elevated()
+    std::env::var_os("AFTERCLIP_HOME").is_some()
+        && (!crate::win32::is_self_elevated() || !crate::win32::admin_prompt_enabled())
 }
 
 pub trait ApiHandlers: Send + Sync + 'static {
