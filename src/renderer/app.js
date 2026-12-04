@@ -117,8 +117,13 @@ function renderStatus() {
   rec.disabled = status.state !== 'ready' && !status.waitingForGame;
   $('record-pause').hidden = !status.recording || !status.canPauseRecording;
   $('record-pause').textContent = status.recordingPaused ? 'Resume' : 'Pause';
-  $('privacy-pause').textContent = status.privacyPaused ? 'Resume capture' : 'Privacy pause';
-  $('privacy-pause').setAttribute('aria-pressed', String(!!status.privacyPaused));
+  // An icon like the mic's beside it, so the capture status keeps its room. Lit while paused.
+  const privacy = $('privacy-pause');
+  const privacyLabel = status.privacyPaused ? 'Resume capture' : 'Privacy pause';
+  privacy.classList.toggle('on', !!status.privacyPaused);
+  privacy.setAttribute('aria-pressed', String(!!status.privacyPaused));
+  privacy.setAttribute('aria-label', privacyLabel);
+  privacy.title = status.privacyPaused ? 'Resume capture: picture and sound are paused' : 'Privacy pause: stops picture and sound until you resume';
   renderCaptureSource();
   $('manual-apply').disabled = !!status.recording;
   $('capture-preset-load').disabled = status.recording || !$('capture-preset').value;
