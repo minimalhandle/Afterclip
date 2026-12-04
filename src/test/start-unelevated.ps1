@@ -35,6 +35,13 @@ public static class Unelevated {
     static extern bool CreateProcessAsUser(IntPtr token, string program, string commandLine, IntPtr processAttributes, IntPtr threadAttributes,
         bool inheritHandles, uint flags, IntPtr environment, string directory, ref StartupInfo startup, out ProcessInformation info);
     [DllImport("kernel32")] static extern bool CloseHandle(IntPtr handle);
+    [DllImport("advapi32", SetLastError = true)] static extern bool GetTokenInformation(IntPtr token, int kind, out int value, int length, out int returned);
+
+    /// Whether Windows counts this token as elevated, which is what Afterclip checks.
+    public static bool Elevated(IntPtr token) {
+        int value, returned;
+        return GetTokenInformation(token, 20, out value, 4, out returned) && value != 0;
+    }
 
     static void Check(bool ok, string what) { if (!ok) throw new Win32Exception(Marshal.GetLastWin32Error(), what); }
 
@@ -48,6 +55,7 @@ public static class Unelevated {
             Check(ConvertStringSidToSid("S-1-16-8192", out sid), "ConvertStringSidToSid");
             var label = new TokenMandatoryLabel { Label = new SidAndAttributes { Sid = sid, Attributes = SE_GROUP_INTEGRITY } };
             Check(SetTokenInformation(token, TokenIntegrityLevel, ref label, Marshal.SizeOf(label) + GetLengthSid(sid)), "SetTokenInformation");
+            Console.Error.WriteLine("start-unelevated: the new process counts as elevated: " + Elevated(token));
             var startup = new StartupInfo { cb = Marshal.SizeOf(typeof(StartupInfo)) };
             ProcessInformation info;
             Check(CreateProcessAsUser(token, program, "\"" + program + "\"", IntPtr.Zero, IntPtr.Zero, false, 0, IntPtr.Zero, null, ref startup, out info), "CreateProcessAsUser");

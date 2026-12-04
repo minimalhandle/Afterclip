@@ -99,6 +99,12 @@ ${printed.trim()}`);
     }
   };
   look(home);
+  // A copy that didn't take itself for a test copy keeps its files where a real install does.
+  const real = path.join(process.env.LOCALAPPDATA ?? '', 'Afterclip');
+  if (process.env.CI && fs.existsSync(real)) {
+    console.error(`--- ${real} holds: ${fs.readdirSync(real).join(', ')}`);
+    look(real);
+  }
   for (const log of logs) console.error(`--- ${path.relative(home, log)} ---
 ${fs.readFileSync(log, 'utf8').slice(-4000).trim()}`);
   if (!logs.length) console.error('It wrote no logs.');
