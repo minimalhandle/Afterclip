@@ -10,16 +10,25 @@ update itself. Each version starts with `## ` and its number. Lines that start w
 - The export worker sleeps when its queue is empty or paused. Game audio reuses device connections and refreshes them when Windows reports a change.
 - The library filters media and sorts just the requested page before building its rows.
 - Save a capture performance baseline in Tools and compare it with a later run, including the build version.
-- Exports, previews, backups and archiving share a work limit so they put less pressure on capture.
+- Exports, backups and archiving take turns so they put less pressure on capture. Library previews keep loading during an export, one at a time.
 - Set a replay RAM budget or pause the replay buffer during full recordings to save memory and disk writes.
 - View capture interruptions in Tools and reopen earlier sessions from View all.
-- Pause picture and sound from the tray, panel or a hotkey. The pre-pause RAM replay can still be saved while paused.
-- Precise trims on supported H.264 files copy the middle of the clip and encode only the boundary frames and audio.
+- Pause picture and sound from the tray, panel or a hotkey. The pre-pause replay, including the disk buffer, can still be saved while paused, and the disk buffer stops writing until you resume.
+- Precise trims on supported H.264 files, including ones with B-frames, copy the middle of the clip and encode only the boundary frames and audio.
 - Tools can recover a playable copy of an interrupted recording when the file contains recoverable video.
 - Save and apply named audio routing presets in Audio settings.
 - Starting a recording is silent, so Afterclip's start beep stays out of recordings and replay clips. The recording indicator and stop beep still work.
 - Saving a clip, screenshot or recording updates that file in the library without rescanning every media folder. Stream Deck actions that use the latest clip find it without sorting the library.
 - Afterclip skips background disk-space checks when low-space warnings are off and no recording is running. The game picker refreshes only while its settings pane is open and focused.
+- Precise trims, edits and shares encode on your graphics card when no game or recording is running, which is several times faster and leaves your CPU free. They fall back to the CPU automatically if the card's encoder is busy or missing.
+- Afterclip's own beeps are filtered out of the microphone and desktop audio it records, so they no longer show up at the start of clips and recordings.
+- A reminder appears when privacy pause has been on for 15 minutes, and every 15 minutes after that.
+- If a recording was cut off by a crash or power cut, Afterclip offers to recover it the next time it starts.
+- Game profiles can switch to one of your audio presets while that game runs. A new hotkey, Next audio preset, steps through your presets.
+- Session history in View all shows how many clips each session saved, and the filter chip names the session you're looking at.
+- The capture performance comparison in Tools marks each change from the baseline in green when it improved and red when it got worse.
+- Performance in Settings shows how much memory the replay buffer is using and how many minutes of play it holds.
+- The library opens faster with large clip folders, because file sizes and dates come from the folder listing.
 
 ## 1.8.0
 

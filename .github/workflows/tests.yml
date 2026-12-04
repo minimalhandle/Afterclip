@@ -1,5 +1,7 @@
-# Runs the tests that need no GPU, capture device or running copy of Afterclip. The capture, end-to-end and UI
-# tests drive the real engine, so they stay local: npm run test:e2e, test:ui, test:capture and test:disk.
+# Runs the tests on GitHub's Windows machines, which are free for a public repository. The capture job builds the
+# real app and drives it on a colour card, on Windows' software renderer with the x264 encoder, so it needs no
+# graphics card. Local only, because they need a real screen or sound device: npm run test:ui, test:capture and
+# test:beeps.
 name: Tests
 
 on:
@@ -73,3 +75,52 @@ jobs:
           node scripts/fetch-obs.js
           node scripts/build-engine.js
       - run: npm run test:media
+
+  capture:
+    name: Capture tests on a colour card
+    runs-on: windows-latest
+    timeout-minutes: 75
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+          key: release
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+      # Up to three tries: ffmpeg-static downloads ffmpeg from GitHub while installing, which occasionally fails.
+      - name: npm ci
+        shell: pwsh
+        run: |
+          foreach ($try in 1..3) {
+            npm ci
+            if ($LASTEXITCODE -eq 0) { exit 0 }
+            if ($try -lt 3) { Start-Sleep -Seconds 30 }
+          }
+          throw 'npm ci failed 3 times'
+      - name: Build the engine, editor tools and Stream Deck plugin
+        env:
+          GITHUB_TOKEN: ${{ github.token }} # so the OBS downloads don't hit the signed-out API limit
+        shell: bash
+        run: |
+          node scripts/fetch-obs.js
+          node scripts/build-engine.js
+          node scripts/prepare-studio.js
+          node scripts/prepare-ocr.js
+          node scripts/build-plugin.js
+          # The packed plugin only goes into installers. The tests use the built plugin folder.
+          mkdir -p streamdeck/dist && touch streamdeck/dist/com.afterclip.clips.streamDeckPlugin
+      - name: Build the app
+        working-directory: src-tauri
+        run: cargo build --release --locked
+      - name: End-to-end
+        run: npm run test:e2e
+      - name: Buffer on disk
+        if: ${{ !cancelled() }}
+        run: npm run test:disk
+      - name: Privacy pause and recording-only mode
+        if: ${{ !cancelled() }}
+        run: npm run test:privacy

@@ -38,11 +38,15 @@ fn extension_kind(path: &Path) -> Option<&'static str> {
 }
 
 fn file_info(path: PathBuf, kind: &'static str) -> Option<FileEntry> {
+    let metadata = fs::symlink_metadata(&path).ok()?;
+    entry_info(path, &metadata, kind)
+}
+
+fn entry_info(path: PathBuf, metadata: &fs::Metadata, kind: &'static str) -> Option<FileEntry> {
     let extension = extension_kind(&path)?;
     if (kind == "screenshot") != (extension == "screenshot") {
         return None;
     }
-    let metadata = fs::symlink_metadata(&path).ok()?;
     if !metadata.file_type().is_file() {
         return None;
     }
@@ -51,7 +55,7 @@ fn file_info(path: PathBuf, kind: &'static str) -> Option<FileEntry> {
         path,
         name,
         size: metadata.len(),
-        modified: modified_ms(&metadata),
+        modified: modified_ms(metadata),
         kind,
     })
 }
@@ -152,11 +156,13 @@ impl Catalogue {
             }
         }
         self.entries.clear();
+        // Windows lists each file's size and date with its name, so a folder of thousands of clips is read in a
+        // few calls rather than by opening every file.
         for (folder, kind) in self.folders.iter().zip(KINDS) {
             self.entries.extend(
                 files_in(folder)
                     .into_iter()
-                    .filter_map(|entry| file_info(entry.path(), kind))
+                    .filter_map(|entry| entry_info(entry.path(), &entry.metadata().ok()?, kind))
                     .map(|entry| (entry.path.clone(), entry)),
             );
         }

@@ -298,7 +298,7 @@ pub(crate) fn list_media_with(core: &Core, include_archive: bool) -> Vec<Media> 
 pub(crate) fn last_clip(core: &Shared) -> Result<String, String> {
     core.catalogue.lock().unwrap().entries(&core.engine)
         .filter(|entry| entry.kind == "clip")
-        .min_by(|a, b| b.modified.total_cmp(&a.modified))
+        .max_by(|a, b| a.modified.total_cmp(&b.modified))
         .map(|entry| entry.path.to_string_lossy().into_owned())
         .ok_or_else(|| "No clips yet".to_string())
 }
@@ -573,8 +573,10 @@ pub(crate) const SWEEP_THUMBNAILS_AFTER: Duration = Duration::from_secs(120);
 pub(crate) const SWEEP_THUMBNAILS_EVERY: Duration = Duration::from_secs(24 * 60 * 60);
 
 /// How many previews of one kind are made at once: a few on the desktop, one during a game.
+/// Previews have their own gate, so the library keeps filling in during a long export. They drop to one at a
+/// time while a game runs or while heavy work, such as an export or backup, holds the shared slot.
 pub(crate) fn previews_at_once(core: &Core) -> usize {
-    if running_game(core).is_some() { 1 } else { previews::AT_ONCE }
+    if heavy_work::busy() || running_game(core).is_some() { 1 } else { previews::AT_ONCE }
 }
 
 /// Deletes cached previews of clips that have gone or changed, such as ones deleted in File Explorer.
@@ -620,7 +622,6 @@ pub fn thumbnail(core: tauri::State<Shared>, payload: String) -> Option<Value> {
             return ready(duration);
         }
     }
-    let _slot = heavy_work::enter(false);
     let _few_at_a_time = core.thumbnails.enter(&image, previews_at_once(&core));
     if !image.exists() {
         fs::create_dir_all(core.engine.thumbs_dir()).ok()?;
@@ -682,7 +683,6 @@ pub fn clip_loudness(core: tauri::State<Shared>, payload: String) -> Result<Valu
         return Ok(found);
     }
     // Shares the scrub strips' gate: both are previews made in the background.
-    let _slot = heavy_work::enter(false);
     let _few_at_a_time = core.strips.enter(&cached, previews_at_once(&core));
     if let Some(found) = fs::read_to_string(&cached).ok().and_then(|t| serde_json::from_str::<Value>(&t).ok()) {
         return Ok(found);
@@ -763,7 +763,6 @@ pub fn preview_strip(core: tauri::State<Shared>, payload: String) -> Option<Valu
     let image = core.engine.thumbs_dir().join(format!("{name}-{mtime}-strip.jpg"));
     // One already made doesn't wait behind one being made for another clip.
     if !image.exists() {
-        let _slot = heavy_work::enter(false);
         let _few_at_a_time = core.strips.enter(&image, previews_at_once(&core));
         if !image.exists() {
             fs::create_dir_all(core.engine.thumbs_dir()).ok()?;

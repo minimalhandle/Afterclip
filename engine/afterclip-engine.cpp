@@ -18,12 +18,15 @@ extern "C" {
 #include <libavcodec/avcodec.h>
 }
 
+#include <algorithm>
+#include <array>
 #include <atomic>
 #include <memory>
 #include <tuple>
 
 #include <cstdarg>
 #include <climits>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <deque>
@@ -122,6 +125,9 @@ ReplayRange g_replayRange;
 bool g_capturePrivate = false;
 uint64_t g_directReplaySaves = 0;
 HANDLE g_recordStopped = nullptr;
+// Set when a recording ends with an error or can.t be finalized at shutdown. The exit code tells the app, which
+// then keeps the file on its list of interrupted recordings.
+bool g_recordingIncomplete = false;
 // The buffer on disk: a muxer sharing the buffer's encoders that writes short files one after another, so a long
 // buffer costs disk writes instead of RAM. The app deletes the files that fall out of the buffer's length.
 obs_output_t *g_disk = nullptr;
@@ -176,7 +182,8 @@ void onReplayStart(void *, calldata_t *)
 }
 void onReplayStop(void *, calldata_t *cd)
 {
-	g_replayRange.clear();
+	// During a privacy pause the frozen pre-pause replay stays, so it can still be saved if the buffer restarts.
+	g_replayRange.clearUnlessFrozen();
 	SetEvent(g_replayStopped);
 	if (!g_quietReplayStop.exchange(false))
 		emitOutputEvent("replay", false, nullptr, nullptr, (int)calldata_int(cd, "code"));
@@ -190,8 +197,184 @@ void onRecordStop(void *, calldata_t *cd)
 {
 	if (g_webcamView)
 		obs_view_set_source(g_webcamView, 0, nullptr);
-	emitOutputEvent("record", false, nullptr, nullptr, (int)calldata_int(cd, "code"));
+	const int code = (int)calldata_int(cd, "code");
+	if (code != OBS_OUTPUT_SUCCESS)
+		g_recordingIncomplete = true;
+	emitOutputEvent("record", false, nullptr, nullptr, code);
 	SetEvent(g_recordStopped);
+}
+
+// Afterclip's beeps play through the speakers, so desktop audio, or a mic near them, would record them. Each is a
+// pure tone at a pitch Afterclip chose, so every microphone and desktop source carries a gate that, only while a
+// beep plays, cuts a narrow band around that beep's pitches: the player hears the beep, and a clip keeps the rest of
+// the sound. Four band-stops in a row, 150 Hz wide, take a 100 ms beep down about 40 dB and remove under 4% of
+// other sound for the moment it lasts.
+const double TONE_BAND_HZ = 150.0;
+const int TONE_SECTIONS_PER_PITCH = 4;
+const size_t TONE_MAX_PITCHES = 6;
+const uint64_t TONE_LEAD_NS = 50000000ULL;  // Before the beep is asked for, in case the request arrives late.
+const uint64_t TONE_TAIL_NS = 400000000ULL; // After it ends, for the time Windows takes to start the sound.
+const uint64_t TONE_FADE_NS = 10000000ULL;
+
+struct ToneRequest {
+	uint64_t serial = 0, from = 0, to = 0;
+	std::vector<double> pitches;
+};
+std::mutex g_toneLock;
+ToneRequest g_tone;
+std::vector<obs_source_t *> g_toneGates;
+std::vector<obs_source_t *> g_toneGateOwners; // The source each gate above sits on.
+
+struct ToneGate {
+	struct Biquad {
+		double b0, b1, b2, a1, a2;
+	};
+	uint64_t serial = 0, from = 0;
+	std::vector<double> pitches;
+	std::vector<Biquad> sections;
+	// Per channel and section: the last two inputs and outputs.
+	std::vector<std::array<double, 4>> state[MAX_AUDIO_CHANNELS];
+	uint32_t rate = 48000;
+};
+
+void *createToneGate(obs_data_t *, obs_source_t *)
+{
+	auto *gate = new ToneGate();
+	const uint32_t rate = audio_output_get_sample_rate(obs_get_audio());
+	gate->rate = rate ? rate : 48000;
+	return gate;
+}
+
+/** A band-stop from the Audio EQ Cookbook. */
+ToneGate::Biquad bandStop(double pitch, uint32_t rate)
+{
+	const double w0 = 2.0 * 3.14159265358979323846 * pitch / rate;
+	const double alpha = sin(w0) / (2.0 * (pitch / TONE_BAND_HZ));
+	const double a0 = 1.0 + alpha;
+	return {1.0 / a0, -2.0 * cos(w0) / a0, 1.0 / a0, -2.0 * cos(w0) / a0, (1.0 - alpha) / a0};
+}
+
+/** How much of the filtered signal to use at a moment: all of it while a beep plays, fading in and out. */
+double toneMix(uint64_t t, uint64_t from, uint64_t to)
+{
+	if (!to || t + TONE_FADE_NS <= from || t >= to + TONE_FADE_NS)
+		return 0.0;
+	if (t < from)
+		return 1.0 - (double)(from - t) / TONE_FADE_NS;
+	if (t > to)
+		return 1.0 - (double)(t - to) / TONE_FADE_NS;
+	return 1.0;
+}
+
+obs_audio_data *filterToneGate(void *data, obs_audio_data *audio)
+{
+	auto *gate = static_cast<ToneGate *>(data);
+	uint64_t from, to, serial;
+	std::vector<double> pitches;
+	{
+		std::lock_guard<std::mutex> lock(g_toneLock);
+		from = g_tone.from;
+		to = g_tone.to;
+		serial = g_tone.serial;
+		if (serial != gate->serial)
+			pitches = g_tone.pitches;
+	}
+	const uint64_t start = audio->timestamp;
+	const uint64_t end = start + util_mul_div64(audio->frames, 1000000000ULL, gate->rate);
+	if (!to || end + TONE_FADE_NS <= from || start >= to + TONE_FADE_NS)
+		return audio;
+	// A new beep: the filters start fresh. The lead before it gives them time to settle on the sound around it. A
+	// beep that only extends the current one keeps them running, so the sound doesn't jump.
+	if (serial != gate->serial && (from != gate->from || pitches != gate->pitches)) {
+		gate->serial = serial;
+		gate->from = from;
+		gate->pitches = pitches;
+		gate->sections.clear();
+		for (double pitch : pitches)
+			for (int i = 0; i < TONE_SECTIONS_PER_PITCH; ++i)
+				gate->sections.push_back(bandStop(pitch, gate->rate));
+		for (auto &channel : gate->state)
+			channel.assign(gate->sections.size(), {0.0, 0.0, 0.0, 0.0});
+	}
+	gate->serial = serial;
+	const size_t channels = (std::min)((size_t)audio_output_get_channels(obs_get_audio()), (size_t)MAX_AUDIO_CHANNELS);
+	for (size_t c = 0; c < channels; ++c) {
+		auto *samples = reinterpret_cast<float *>(audio->data[c]);
+		if (!samples)
+			continue;
+		for (uint32_t i = 0; i < audio->frames; ++i) {
+			double wet = samples[i];
+			for (size_t k = 0; k < gate->sections.size(); ++k) {
+				const ToneGate::Biquad &n = gate->sections[k];
+				std::array<double, 4> &s = gate->state[c][k];
+				const double out = n.b0 * wet + n.b1 * s[0] + n.b2 * s[1] - n.a1 * s[2] - n.a2 * s[3];
+				s[1] = s[0];
+				s[0] = wet;
+				s[3] = s[2];
+				s[2] = out;
+				wet = out;
+			}
+			const double mix = toneMix(start + util_mul_div64(i, 1000000000ULL, gate->rate), from, to);
+			samples[i] = (float)(samples[i] * (1.0 - mix) + wet * mix);
+		}
+	}
+	return audio;
+}
+
+void registerToneGate()
+{
+	obs_source_info info = {};
+	info.id = "afterclip_tone_gate";
+	info.type = OBS_SOURCE_TYPE_FILTER;
+	info.output_flags = OBS_SOURCE_AUDIO;
+	info.get_name = [](void *) -> const char * { return "Afterclip Tone Gate"; };
+	info.create = createToneGate;
+	info.destroy = [](void *data) { delete static_cast<ToneGate *>(data); };
+	info.filter_audio = filterToneGate;
+	obs_register_source(&info);
+}
+
+void addToneGate(obs_source_t *source)
+{
+	obs_source_t *gate = obs_source_create_private("afterclip_tone_gate", "Tone Gate", nullptr);
+	if (!gate)
+		return;
+	obs_source_filter_add(source, gate);
+	g_toneGates.push_back(gate);
+	g_toneGateOwners.push_back(source);
+}
+
+/** Runs on the command reader, so a beep is hidden even while a long command, such as a clip save, is running. */
+void hideOwnTone(const std::string &line)
+{
+	obs_data_t *c = obs_data_create_from_json(line.c_str());
+	if (!c)
+		return;
+	const uint64_t now = os_gettime_ns();
+	const uint64_t length = (uint64_t)((std::max)(0.0, obs_data_get_double(c, "seconds")) * 1e9);
+	std::vector<double> pitches;
+	obs_data_array_t *list = obs_data_get_array(c, "pitches");
+	for (size_t i = 0; list && i < obs_data_array_count(list); ++i) {
+		obs_data_t *item = obs_data_array_item(list, i);
+		const double pitch = obs_data_get_double(item, "pitch");
+		obs_data_release(item);
+		if (pitch >= 50.0 && pitch <= 8000.0)
+			pitches.push_back(pitch);
+	}
+	obs_data_array_release(list);
+	obs_data_release(c);
+	std::lock_guard<std::mutex> lock(g_toneLock);
+	// A beep that starts while the last is still covered extends that window and adds its pitches.
+	if (now >= g_tone.to) {
+		g_tone.from = now - TONE_LEAD_NS;
+		g_tone.pitches.clear();
+	}
+	for (double pitch : pitches)
+		if (g_tone.pitches.size() < TONE_MAX_PITCHES &&
+		    std::find(g_tone.pitches.begin(), g_tone.pitches.end(), pitch) == g_tone.pitches.end())
+			g_tone.pitches.push_back(pitch);
+	g_tone.to = (std::max)(g_tone.to, now + length + TONE_TAIL_NS);
+	++g_tone.serial;
 }
 
 void registerReplayOutput()
@@ -588,6 +771,11 @@ void addStats(obs_data_t *reply)
 		obs_data_set_int(reply, "captureWriteBytes", (long long)io.WriteTransferCount);
 	obs_data_set_int(reply, "bufferWriteBytes", g_disk ? (long long)obs_output_get_total_bytes(g_disk) : 0);
 	obs_data_set_int(reply, "directReplaySaves", (long long)g_directReplaySaves);
+	uint64_t replayBytes = 0;
+	double replaySeconds = 0;
+	g_replayRange.usage(replayBytes, replaySeconds);
+	obs_data_set_int(reply, "replayBytes", (long long)replayBytes);
+	obs_data_set_double(reply, "replaySeconds", replaySeconds);
 }
 
 /**
@@ -628,6 +816,8 @@ int createAudioSources(obs_data_t *c)
 				obs_source_set_muted(source, obs_data_get_bool(c, "micMuted"));
 				addCleanMicFilters(source, obs_data_get_bool(c, "cleanMic"));
 			}
+			if (kind != "app")
+				addToneGate(source);
 			g_audioSources.push_back(source);
 			obs_set_output_source((uint32_t)g_audioSources.size(), source);
 		} else {
@@ -1502,6 +1692,7 @@ bool cmdRecordStart(obs_data_t *c, std::string &error)
 		error = "The previous recording is still stopping";
 		return false;
 	}
+	g_recordingIncomplete = false;
 	obs_output_release(g_record);
 	g_record = nullptr;
 	clearWebcamView();
@@ -1571,11 +1762,18 @@ void shutdownAll()
 		obs_source_filter_remove(g_cleanFilterOwners[i], g_cleanFilters[i]);
 		obs_source_release(g_cleanFilters[i]);
 	}
+	for (size_t i = 0; i < g_toneGates.size(); i++) {
+		obs_source_filter_remove(g_toneGateOwners[i], g_toneGates[i]);
+		obs_source_release(g_toneGates[i]);
+	}
+	g_toneGates.clear();
+	g_toneGateOwners.clear();
 	if (g_cpuInfo)
 		os_cpu_usage_info_destroy(g_cpuInfo);
 	if (g_record && obs_output_active(g_record)) {
 		obs_output_stop(g_record);
-		WaitForSingleObject(g_recordStopped, 8000);
+		if (WaitForSingleObject(g_recordStopped, 8000) != WAIT_OBJECT_0)
+			g_recordingIncomplete = true;
 	}
 	if (g_disk && obs_output_active(g_disk))
 		obs_output_force_stop(g_disk);
@@ -1886,7 +2084,8 @@ bool handle(const std::string &line)
 
 
 	} else if (cmd == "saveRange") {
-		ok = g_replay && obs_output_active(g_replay) && g_replayRange.exportTo(
+		// While privacy paused, the frozen pre-pause replay can be saved even if the buffer has since stopped.
+		ok = g_replay && (obs_output_active(g_replay) || g_capturePrivate) && g_replayRange.exportTo(
 			obs_data_get_string(c, "path"), obs_data_get_int(c, "seconds"), g_video, g_audio, g_hdr, error);
 		if (ok)
 			++g_directReplaySaves;
@@ -2045,6 +2244,10 @@ void readCommands()
 {
 	std::string line;
 	while (std::getline(std::cin, line)) {
+		if (line.find(R"("cmd":"hideTone")") != std::string::npos) {
+			hideOwnTone(line);
+			continue;
+		}
 		std::lock_guard<std::mutex> lock(g_queueLock);
 		g_queue.push_back(line);
 		SetEvent(g_queued);
@@ -2095,6 +2298,7 @@ int main()
 	}
 	obs_add_data_path((root + "/data/").c_str());
 	registerReplayOutput();
+	registerToneGate();
 
 	std::thread(readCommands).detach();
 
@@ -2126,5 +2330,5 @@ int main()
 	if (g_log)
 		fclose(g_log);
 	// Plugin threads can outlive main's statics, so leave without running them.
-	ExitProcess(0);
+	ExitProcess(g_recordingIncomplete ? 3 : 0);
 }

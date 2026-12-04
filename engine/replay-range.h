@@ -105,6 +105,23 @@ public:
 		bytes = keyframes = 0;
 	}
 
+	// What the buffer holds now: its size, and the time from its first packet to its last.
+	void usage(uint64_t &heldBytes, double &seconds)
+	{
+		std::lock_guard<std::mutex> lock(mutex);
+		heldBytes = bytes;
+		seconds = buffered.empty() ? 0.0 : (buffered.back().value.dts_usec - buffered.front().value.dts_usec) / 1e6;
+	}
+
+	void clearUnlessFrozen()
+	{
+		std::lock_guard<std::mutex> lock(mutex);
+		if (frozen)
+			return;
+		buffered.clear();
+		bytes = keyframes = 0;
+	}
+
 	static void packetCallback(void *owner, encoder_packet *packet)
 	{
 		if (packet)

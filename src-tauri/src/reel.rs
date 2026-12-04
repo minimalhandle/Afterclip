@@ -128,7 +128,7 @@ pub fn make_weekly_reel(core: tauri::State<Shared>) -> Result<Option<Reel>, Stri
     if on_game_or_recording(&core) {
         return Err("Close your game, or stop recording, first.".into());
     }
-    let _slot = heavy_work::enter(true);
+    let _slot = heavy_work::enter();
     if on_game_or_recording(&core) { return Err("Close your game, or stop recording, first.".into()); }
     let reel = make(&core)?;
     if let Some(reel) = &reel {

@@ -192,7 +192,7 @@ fn change_privacy(core: &Shared) -> Result<bool, String> {
 }
 
 /// Updates hold off during these, so they never interrupt anything.
-pub(crate) fn on_game_or_recording(core: &Shared) -> bool {
+pub(crate) fn on_game_or_recording(core: &Core) -> bool {
     core.engine.status().recording || running_game(core).is_some()
 }
 
@@ -276,6 +276,8 @@ impl Core {
 
     fn tone(&self, frequencies: &[f64]) {
         if self.settings.lock().unwrap().beep_enabled {
+            // Heard, but kept out of clips and recordings.
+            self.engine.hide_own_tone(frequencies, win32::tone_seconds(frequencies));
             play_tones(frequencies);
         }
     }
@@ -815,12 +817,12 @@ impl ApiHandlers for Api {
         Ok(json!({ "file": clip }))
     }
     fn compress_last_clip(&self) -> Result<Value, String> {
-        let _slot = heavy_work::enter(true);
+        let _slot = heavy_work::enter();
         let clip = PathBuf::from(last_clip(&self.0)?);
         self.0.compress(&clip, &clip, &self.0.share_audio(&[])).map(|file| json!({ "file": file }))
     }
     fn send_last_clip(&self) -> Result<Value, String> {
-        let _slot = heavy_work::enter(true);
+        let _slot = heavy_work::enter();
         let clip = last_clip(&self.0)?;
         self.0.send_to_discord(Path::new(&clip), self.0.first_webhook(), &self.0.share_audio(&[])).map(|_| json!({ "file": clip }))
     }
@@ -831,7 +833,7 @@ impl ApiHandlers for Api {
         *self.0.test_free_bytes.lock().unwrap() = bytes;
     }
     fn vertical_last_clip(&self) -> Result<Value, String> {
-        let _slot = heavy_work::enter(true);
+        let _slot = heavy_work::enter();
         let clip = PathBuf::from(last_clip(&self.0)?);
         self.0.make_vertical(&clip, &clip, &self.0.share_audio(&[])).map(|file| json!({ "file": file }))
     }
@@ -860,6 +862,7 @@ impl ApiHandlers for Api {
             "crash" => self.0.engine.test_crash(),
             "stop-replay" => { let _ = self.0.engine.test_stop_replay(); }
             "buffer-to-disk" => { let _ = self.0.engine.move_buffer_to_disk(); }
+            "privacy" => { let _ = change_privacy(&self.0); }
             _ => {}
         }
     }
@@ -948,6 +951,12 @@ fn register_hotkeys(core: &Shared) {
     register(&settings.star_clip_hotkey, Box::new(move |core| {
         let core = Arc::clone(core);
         thread::spawn(move || { let _ = core.clip_and_star(star_seconds); });
+    }));
+    register(&settings.audio_preset_hotkey, Box::new(|core| {
+        let core = Arc::clone(core);
+        thread::spawn(move || {
+            if let Err(error) = next_audio_preset(&core) { core.fail("audio-preset", error); }
+        });
     }));
     register(&settings.record_hotkey, Box::new(|core| {
         let core = Arc::clone(core);
@@ -1367,7 +1376,7 @@ fn share_clip(core: tauri::State<Shared>, payload: ShareArgs) -> Result<Option<S
 }
 
 fn run_share(core: &Shared, payload: ShareArgs) -> Result<Option<String>, String> {
-    let _slot = heavy_work::enter(true);
+    let _slot = heavy_work::enter();
     run_share_with_slot(core, payload)
 }
 
@@ -1737,6 +1746,32 @@ fn toggle_card(core: &Shared) -> Result<bool, String> {
     switch_card(core, None)
 }
 
+/// Switches to the audio preset after the one in use, or the first if none matches.
+fn next_audio_preset(core: &Shared) -> Result<(), String> {
+    let mut chosen = String::new();
+    let mut toast = false;
+    apply_settings(core, |current| {
+        if current.audio_presets.is_empty() {
+            return Err("Save an audio preset in Settings, under Audio, first.".into());
+        }
+        if core.engine.status().recording {
+            return Err("Stop recording before switching audio presets.".into());
+        }
+        let next = current.current_audio_preset().map_or(0, |index| (index + 1) % current.audio_presets.len());
+        let preset = &current.audio_presets[next];
+        chosen = preset.name.clone();
+        toast = current.toast_enabled;
+        let mut changed = current.clone();
+        changed.use_audio_preset(preset);
+        Ok(changed)
+    })?;
+    if toast {
+        win32::show_toast(&format!("Audio preset: {chosen}"));
+    }
+    let _ = core.app.emit("feedback", json!({ "kind": "audio-preset", "ok": true, "name": chosen }));
+    Ok(())
+}
+
 fn switch_card(core: &Shared, replay: Option<i64>) -> Result<bool, String> {
     let (mut on, mut toast) = (false, false);
     let mut saved = false;
@@ -2096,7 +2131,7 @@ fn sync_angle(core: tauri::State<Shared>, payload: String) -> Result<Value, Stri
 
 #[tauri::command(async)]
 fn export_edit(core: tauri::State<Shared>, payload: ExportArgs) -> Result<String, String> {
-    let _slot = heavy_work::enter(true);
+    let _slot = heavy_work::enter();
     let core: Shared = Arc::clone(&core);
     if payload.segments.is_empty() {
         return Err("Add a clip first".into());
@@ -2389,6 +2424,17 @@ fn main() {
                             core.catalogue.lock().unwrap().file_changed(Path::new(&file));
                         }
                         let _ = events.emit("feedback", json!({ "kind": "recording-saved", "ok": true, "file": file }));
+                    }
+                    EngineEvent::RecordingStopped => {
+                        // Not on the engine's reader thread, which must stay free to read the replies.
+                        if let Some(core) = events.try_state::<Shared>() {
+                            let core = Arc::clone(&core);
+                            thread::spawn(move || {
+                                if let Err(error) = core.engine.restore_replay_after_recording() {
+                                    core.log_ui(&format!("Couldn't resume the replay buffer: {error}"));
+                                }
+                            });
+                        }
                     }
                     EngineEvent::Warning(message) => {
                         let _ = events.emit("feedback", json!({ "kind": "warning", "ok": false, "message": message }));

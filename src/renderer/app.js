@@ -531,7 +531,7 @@ async function loadSessionHistory() {
   pastSessions = history;
   const select = $('session-history');
   select.replaceChildren(new Option('Session history', ''), ...history.map((session, index) =>
-    new Option(`${session.name} · ${new Date(session.startMs).toLocaleString()}`, String(index))));
+    new Option(`${session.name} · ${new Date(session.startMs).toLocaleString()} · ${clipCount(session.clips ?? 0)}`, String(index))));
 }
 
 $('session-history').onchange = (event) => {
@@ -539,6 +539,17 @@ $('session-history').onchange = (event) => {
   event.target.value = '';
   loadMedia(0);
 };
+
+function clipCount(clips) {
+  return `${clips} ${clips === 1 ? 'clip' : 'clips'}`;
+}
+
+/** Names the session being shown, so it's clear the list is filtered and to which session. */
+function sessionChipText() {
+  const name = sessionFilter.game ?? sessionFilter.name;
+  const when = sessionFilter === lastSession ? 'Last session' : new Date(sessionFilter.startMs).toLocaleDateString();
+  return `${name ? `${name} · ` : ''}${when} · ${clipCount(page.total)} ×`;
+}
 
 function mediaFilters() {
   if (!libraryOpen) return { kind };
@@ -634,6 +645,7 @@ function tagField(m) {
 function renderMedia() {
   const shown = media;
   $('session-filter').hidden = !sessionFilter;
+  if (sessionFilter) $('session-filter').textContent = sessionChipText();
   renderSession();
   $('view-all').textContent = `View all (${page.kindTotal})`;
   $('library-page').hidden = !libraryOpen || page.total <= PAGE_SIZE;
@@ -1399,6 +1411,10 @@ async function pollStats() {
   $('stat-render').textContent = `${s.renderLagged} of ${s.renderTotal}`;
   $('stat-cpu').textContent = `${s.cpu.toFixed(1)}%`;
   $('stat-memory').textContent = sizeFromMb(s.memoryMb);
+  const covered = Math.round(s.replaySeconds ?? 0);
+  $('stat-replay').textContent = s.replayBytes
+    ? `${sizeFromMb(Math.round(s.replayBytes / 1048576))} · ${Math.floor(covered / 60)}:${String(covered % 60).padStart(2, '0')}`
+    : status.bufferOnDisk ? 'Buffer is on disk' : 'Empty';
   $('stat-disk').textContent = sizeFromMb(s.diskFreeMb);
 }
 
@@ -1881,6 +1897,9 @@ function renderProfiles() {
       profileSelect('Game audio', p.gameAudio === undefined || p.gameAudio === null ? '' : String(p.gameAudio), [USE_DEFAULT, ['true', 'On'], ['false', 'Off']], (v) => { p.gameAudio = v ? v === 'true' : undefined; }),
       profileSelect('Vertical mode', p.vertical === undefined || p.vertical === null ? '' : String(p.vertical), [USE_DEFAULT, ['true', 'On'], ['false', 'Off']], (v) => { p.vertical = v ? v === 'true' : undefined; }),
     );
+    if (settings.audioPresets.length || p.audioPreset) {
+      card.append(profileSelect('Audio preset', p.audioPreset ?? '', [USE_DEFAULT, ...settings.audioPresets.map(({ name }) => [name, name])], (v) => { p.audioPreset = optional(v); }));
+    }
     return card;
   }));
 }
@@ -2012,6 +2031,7 @@ function fillForm() {
   renderAudioPresets();
   fillManualTarget();
   bindHotkey($('starClipHotkey'), () => settings.starClipHotkey, (v) => { settings.starClipHotkey = v; scheduleSave(); });
+  bindHotkey($('audioPresetHotkey'), () => settings.audioPresetHotkey, (v) => { settings.audioPresetHotkey = v; scheduleSave(); });
   bindHotkey($('recordHotkey'), () => settings.recordHotkey, (v) => { settings.recordHotkey = v; scheduleSave(); });
   bindHotkey($('replayHotkey'), () => settings.replayHotkey, (v) => { settings.replayHotkey = v; scheduleSave(); });
   bindHotkey($('privacyHotkey'), () => settings.privacyHotkey, (v) => { settings.privacyHotkey = v; scheduleSave(); });
@@ -2223,6 +2243,11 @@ api.on('feedback', (f) => {
     showBanner('Capture is running again. The buffer started over.', 'good');
   } else if (f.kind === 'buffer-on-disk') {
     showBanner(f.message, 'good');
+  } else if (f.kind === 'audio-preset' && f.ok) {
+    showBanner(`Audio preset: ${f.name}`, 'good');
+    refresh().then((state) => { settings = state.settings; fillForm(); });
+  } else if (f.kind === 'privacy-reminder') {
+    showBanner(f.message, 'bad');
   } else if (f.kind === 'reel' && f.ok) {
     const total = Math.round(f.seconds);
     showBanner(`Your weekly reel is ready: ${f.clips} clips, ${Math.floor(total / 60)}:${String(total % 60).padStart(2, '0')}. It's tagged #reel.`, 'good');
@@ -2347,6 +2372,7 @@ $('audio-preset-save').onclick = () => {
   settings.audioPresets.splice(index < 0 ? settings.audioPresets.length : index, index < 0 ? 0 : 1, preset);
   $('audio-preset-name').value = '';
   renderAudioPresets(name);
+  renderProfiles();
   scheduleSave();
 };
 $('audio-preset-apply').onclick = () => {
@@ -2363,6 +2389,7 @@ $('audio-preset-apply').onclick = () => {
 $('audio-preset-remove').onclick = () => {
   settings.audioPresets = settings.audioPresets.filter(({ name }) => name !== $('audio-preset').value);
   renderAudioPresets('');
+  renderProfiles();
   scheduleSave();
 };
 $('mic').onclick = () => api.invoke('toggle-mic').catch(() => undefined);
@@ -2646,4 +2673,29 @@ refresh().then((state) => {
   renderSummary();
   renderEstimate();
   if (state.hotkeyFailures.length) showBanner(`These hotkeys are held by another app: ${state.hotkeyFailures.join(', ')}`, 'bad');
+  else offerRecovery();
 }).finally(() => api.ready());
+
+/** A recording cut off by a crash or power cut can usually be saved. Asks once each start until it is. */
+async function offerRecovery() {
+  const files = await api.invoke('interrupted-recordings').catch(() => []);
+  if (!files.length) return;
+  const text = files.length === 1 ? 'A recording was cut off when Afterclip last closed.' : `${files.length} recordings were cut off when Afterclip last closed.`;
+  showBanner(text, 'bad', { label: 'Recover', run: () => recoverRecordings(files) });
+}
+
+async function recoverRecordings(files) {
+  showBanner(files.length === 1 ? 'Recovering the recording…' : `Recovering ${files.length} recordings…`, 'good');
+  let saved = 0;
+  for (const file of files) {
+    try {
+      await api.invoke('recover-recording', file);
+      saved += 1;
+    } catch (e) {
+      showBanner(errorText(e), 'bad');
+      return;
+    }
+  }
+  showBanner(saved === 1 ? 'Recording recovered. It is in your recordings.' : `Recovered ${saved} recordings.`, 'good');
+  await refresh();
+}

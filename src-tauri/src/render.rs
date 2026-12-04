@@ -68,7 +68,20 @@ impl Drop for WorkDir {
     }
 }
 
+/// Runs the editor's ffmpeg. A hardware encode that fails, such as when other apps hold every encoder session, is
+/// tried once more on the CPU.
 fn ffmpeg(core: &Core, folder: &WorkDir, args: &[OsString]) -> Result<(), String> {
+    match (run_ffmpeg(core, folder, args), software_fallback(args)) {
+        (Err(_), Some((at, length, software))) => {
+            let mut retry = args.to_vec();
+            retry.splice(at..at + length, software.iter().map(OsString::from));
+            run_ffmpeg(core, folder, &retry)
+        }
+        (result, _) => result,
+    }
+}
+
+fn run_ffmpeg(core: &Core, folder: &WorkDir, args: &[OsString]) -> Result<(), String> {
     let local = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../vendor/studio/ffmpeg.exe");
     let binary = core
         .app
@@ -105,22 +118,49 @@ fn push(args: &mut Vec<OsString>, values: &[&str]) {
     args.extend(values.iter().map(OsString::from));
 }
 
-fn video_encoder(args: &mut Vec<OsString>) {
-    push(
-        args,
-        &[
-            "-c:v",
-            "libx264",
-            "-threads:v",
-            "4",
-            "-preset",
-            "veryfast",
-            "-crf",
-            "19",
-            "-pix_fmt",
-            "yuv420p",
-        ],
-    );
+const X264: &[&str] = &["-c:v", "libx264", "-threads:v", "4", "-preset", "veryfast", "-crf", "19", "-pix_fmt", "yuv420p"];
+const X265_HDR: &[&str] = &["-c:v", "libx265", "-threads:v", "4", "-x265-params", "pools=4:frame-threads=2", "-preset",
+    "fast", "-crf", "19", "-pix_fmt", "yuv420p10le", "-tag:v", "hvc1"];
+const GPU_H264: [&[&str]; 3] = [
+    &["-c:v", "h264_nvenc", "-preset", "p5", "-tune", "hq", "-rc", "vbr", "-cq", "24", "-b:v", "0", "-spatial-aq", "1", "-pix_fmt", "yuv420p"],
+    &["-c:v", "h264_amf", "-quality", "quality", "-rc", "cqp", "-qp_i", "20", "-qp_p", "22", "-qp_b", "24", "-pix_fmt", "yuv420p"],
+    &["-c:v", "h264_qsv", "-preset", "medium", "-global_quality", "21", "-pix_fmt", "nv12"],
+];
+const GPU_HDR: [&[&str]; 1] = [&["-c:v", "hevc_nvenc", "-preset", "p5", "-tune", "hq", "-rc", "vbr", "-cq", "21", "-b:v", "0",
+    "-profile:v", "main10", "-pix_fmt", "p010le", "-tag:v", "hvc1"]];
+
+/// The first hardware encoder that opens on this PC, found once per run with a tiny encode.
+fn working_gpu(core: &Core, hdr: bool) -> Option<&'static [&'static str]> {
+    static H264: OnceLock<Option<&'static [&'static str]>> = OnceLock::new();
+    static HDR: OnceLock<Option<&'static [&'static str]>> = OnceLock::new();
+    let (cell, choices): (_, &[&'static [&'static str]]) = if hdr { (&HDR, &GPU_HDR) } else { (&H264, &GPU_H264) };
+    *cell.get_or_init(|| {
+        let folder = WorkDir::create(core).ok()?;
+        choices.iter().copied().find(|encoder| {
+            let mut args = Vec::new();
+            push(&mut args, &["-f", "lavfi", "-i", "testsrc2=s=1280x720:r=30", "-frames:v", "3"]);
+            push(&mut args, encoder);
+            push(&mut args, &["-f", "null", "-"]);
+            run_ffmpeg(core, &folder, &args).is_ok()
+        })
+    })
+}
+
+/// Exports use the graphics card's encoder when nothing else needs it, which is several times faster than the CPU
+/// and leaves the processor free. During a game or a recording the card is busy, so the CPU encodes instead.
+fn video_encoder(core: &Core, args: &mut Vec<OsString>, hdr: bool) {
+    let software = if hdr { X265_HDR } else { X264 };
+    let gpu = if on_game_or_recording(core) { None } else { working_gpu(core, hdr) };
+    push(args, gpu.unwrap_or(software));
+}
+
+/// Where these arguments name a hardware encoder: its position, length and the software encoder to use instead.
+fn software_fallback(args: &[OsString]) -> Option<(usize, usize, &'static [&'static str])> {
+    let choices = GPU_H264.iter().map(|gpu| (*gpu, X264)).chain(GPU_HDR.iter().map(|gpu| (*gpu, X265_HDR)));
+    choices.into_iter().find_map(|(gpu, software)| {
+        let at = args.windows(gpu.len()).position(|window| window.iter().zip(gpu).all(|(a, b)| a == b))?;
+        Some((at, gpu.len(), software))
+    })
 }
 
 pub(crate) fn recover_recording_file(core: &Core, source: &Path) -> Result<PathBuf, String> {
@@ -163,8 +203,12 @@ fn publish(core: &Core, source: &Path, label: &str, rendered: &Path) -> Result<P
 
 /// Splices closed H.264 GOPs with re-encoded boundary frames and one continuous audio encode.
 fn smart_trim(core: &Core, folder: &WorkDir, file: &Path, start: f64, end: f64, tracks: usize) -> Option<PathBuf> {
-    let [middle_start, middle_end, fps] = core.engine.smart_trim_bounds(file, start, end)?;
+    let [middle_start, middle_end, fps, delay] = core.engine.smart_trim_bounds(file, start, end)?;
     if !fps.is_finite() || !(1.0..=240.0).contains(&fps) { return None; }
+    // A keyframe with B-frames is decoded a few frames before it's shown. The encoded ends have no B-frames, so
+    // their decode times move back by the same amount, or decode times would go backwards where pieces meet.
+    let delay_frames = (delay * fps).round();
+    if !delay.is_finite() || delay < 0.0 || (delay * fps - delay_frames).abs() > 0.01 || delay_frames > 16.0 { return None; }
     let first_frame = (start * fps - 1e-6).ceil();
     let end_frame = (end * fps - 1e-6).ceil();
     let left_frames = (middle_start * fps).round() - first_frame;
@@ -178,15 +222,23 @@ fn smart_trim(core: &Core, folder: &WorkDir, file: &Path, start: f64, end: f64, 
         push(&mut args, &["-xerror", "-ss", &timing(from), "-i"]);
         args.push(file.into());
         push(&mut args, &["-map", "0:v:0", "-frames:v", &frames.to_string(), "-an"]);
-        video_encoder(&mut args);
-        push(&mut args, &["-bf", "0", "-x264-params", "repeat-headers=1:sps-id=31", "-f", "mpegts", name]);
+        push(&mut args, X264);
+        push(&mut args, &["-bf", "0", "-x264-params", "repeat-headers=1:sps-id=31"]);
+        if delay_frames > 0.0 {
+            push(&mut args, &["-bsf:v", &format!("setts=dts=DTS-round({}/TB)", timing(delay))]);
+        }
+        push(&mut args, &["-f", "mpegts", name]);
         ffmpeg(core, folder, &args).ok()?;
     }
-    let middle_duration = middle_end - middle_start;
+    // Counted in frames, not time: from an IDR frame, the next this many samples are exactly the frames shown
+    // before the last keyframe, B-frames or not. The seek lands a moment after the keyframe so rounding can't
+    // move it back a whole GOP.
+    let middle_frames = ((middle_end - middle_start) * fps).round();
+    let middle_duration = middle_frames / fps;
     let mut args = Vec::new();
-    push(&mut args, &["-xerror", "-ss", &timing(middle_start), "-i"]);
+    push(&mut args, &["-xerror", "-ss", &timing(middle_start + 0.25 / fps), "-i"]);
     args.push(file.into());
-    push(&mut args, &["-t", &timing(middle_duration), "-map", "0:v:0", "-c:v", "copy", "-an",
+    push(&mut args, &["-frames:v", &middle_frames.to_string(), "-map", "0:v:0", "-c:v", "copy", "-an",
         "-bsf:v", "h264_mp4toannexb", "-f", "mpegts", "middle.ts"]);
     ffmpeg(core, folder, &args).ok()?;
     let pieces = format!("ffconcat version 1.0\nfile first.ts\nduration {}\nfile middle.ts\nduration {}\nfile last.ts\n",
@@ -285,9 +337,9 @@ pub(crate) fn precise_with_effects(
         push(&mut args, &["-map", &format!("[audio{track}]"), &format!("-map_metadata:s:a:{index}"), &format!("0:s:a:{track}")]);
     }
     if hdr {
-        push(&mut args, &["-c:v", "libx265", "-threads:v", "4", "-x265-params", "pools=4:frame-threads=2", "-preset", "fast", "-crf", "19", "-pix_fmt", "yuv420p10le", "-tag:v", "hvc1"]);
+        video_encoder(core, &mut args, true);
     } else {
-        video_encoder(&mut args);
+        video_encoder(core, &mut args, false);
     }
     push(&mut args, &["-c:a", "aac", "-b:a", "192k", "-map_chapters", "-1", "-abort_on", "empty_output_stream", "-movflags", "+faststart", "precise.mp4"]);
     ffmpeg(core, &folder, &args)?;
@@ -302,7 +354,7 @@ pub(crate) fn precise_with_effects(
 
 #[tauri::command(async)]
 pub fn export_webcam(core: tauri::State<Shared>, payload: String) -> Result<String, String> {
-    let _slot = heavy_work::enter(true);
+    let _slot = heavy_work::enter();
     let path = own_media(&core, &payload)?;
     if core.engine.video_track_count(&path)? < 2 { return Err("This recording has no separate webcam track.".into()); }
     let _job = core.analysis_lock.try_lock().map_err(|_| "Another export or analysis is running.")?;
@@ -342,7 +394,7 @@ fn interval(from: f64, to: f64, start: f64, end: f64) -> Result<(f64, f64), Stri
 
 #[tauri::command(async)]
 pub fn render_clip(core: tauri::State<Shared>, payload: Export) -> Result<String, String> {
-    let _slot = heavy_work::enter(true);
+    let _slot = heavy_work::enter();
     let _job = core
         .analysis_lock
         .try_lock()
@@ -420,7 +472,7 @@ pub fn render_clip(core: tauri::State<Shared>, payload: Export) -> Result<String
             .map_or_else(|| "-filter:a".into(), |track| format!("-filter:a:{track}"));
         push(&mut args, &[&option, &filter]);
     }
-    video_encoder(&mut args);
+    video_encoder(&core, &mut args, false);
     push(&mut args, &["-movflags", "+faststart", "output.mp4"]);
     ffmpeg(&core, &folder, &args)?;
     finish(&core, &source, "redacted", &folder.path("output.mp4"))
@@ -428,7 +480,7 @@ pub fn render_clip(core: tauri::State<Shared>, payload: Export) -> Result<String
 
 #[tauri::command(async)]
 pub fn export_angles(core: tauri::State<Shared>, payload: AngleExport) -> Result<String, String> {
-    let _slot = heavy_work::enter(true);
+    let _slot = heavy_work::enter();
     let _job = core
         .analysis_lock
         .try_lock()
@@ -513,7 +565,8 @@ pub fn export_angles(core: tauri::State<Shared>, payload: AngleExport) -> Result
                 ],
             );
         }
-        video_encoder(&mut args);
+        // Pieces are joined without re-encoding, so they all need the same encoder, whatever happens mid-export.
+        push(&mut args, X264);
         let segment = format!("angle-{index}.mp4");
         args.push(segment.clone().into());
         ffmpeg(&core, &folder, &args)?;
@@ -554,4 +607,27 @@ pub fn export_angles(core: tauri::State<Shared>, payload: AngleExport) -> Result
     );
     ffmpeg(&core, &folder, &args)?;
     finish(&core, &first, "angles", &folder.path("replay.mp4"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn arguments(parts: &[&[&str]]) -> Vec<OsString> {
+        parts.iter().flat_map(|part| part.iter().map(OsString::from)).collect()
+    }
+
+    #[test]
+    fn a_failed_hardware_encode_is_retried_with_the_matching_software_encoder() {
+        let input: &[&str] = &["-i", "clip.mp4", "-map", "0:v:0"];
+        let output: &[&str] = &["-movflags", "+faststart", "out.mp4"];
+        for (gpu, software) in GPU_H264.iter().map(|gpu| (*gpu, X264)).chain(GPU_HDR.iter().map(|gpu| (*gpu, X265_HDR))) {
+            let args = arguments(&[input, gpu, output]);
+            let (at, length, chosen) = software_fallback(&args).expect("a hardware encoder is found");
+            let mut retry = args.clone();
+            retry.splice(at..at + length, chosen.iter().map(OsString::from));
+            assert_eq!(retry, arguments(&[input, software, output]));
+        }
+        assert!(software_fallback(&arguments(&[input, X264, output])).is_none(), "a software encode isn't retried");
+    }
 }

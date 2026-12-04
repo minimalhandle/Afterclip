@@ -15,6 +15,8 @@
     "test:ui": "node src/test/ui.js",
     "test:plugin": "node src/test/plugin-test.js",
     "test:disk": "node src/test/disk-buffer.js",
+    "test:privacy": "node src/test/privacy-buffer.js",
+    "test:beeps": "node src/test/beeps.js",
     "plugin": "node scripts/build-plugin.js && npx -y @elgato/cli@1.10.4 pack streamdeck/com.afterclip.clips.sdPlugin --output streamdeck/dist --force --no-update-check",
     "brand": "node scripts/build-brand.js && tauri icon branding/afterclip-icon-1024.png -o src-tauri/icons"
   },

@@ -105,6 +105,9 @@ pub struct GameProfile {
     pub auto_record: bool,
     #[serde(default)]
     pub capture_privacy: bool,
+    /// The audio preset, by name, this game switches to while it's running.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audio_preset: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -212,6 +215,8 @@ pub struct Settings {
     pub even_audio: bool,
     /// Saves a clip of star_clip_seconds and stars it, so clean-up never removes it.
     pub star_clip_hotkey: String,
+    /// Switches to the next audio preset.
+    pub audio_preset_hotkey: String,
     /// 0 means the whole buffer.
     pub star_clip_seconds: i64,
     /// Relaunches through UAC at every start, which some games need for game capture.
@@ -399,6 +404,7 @@ impl Settings {
             vertical_layouts: Default::default(),
             even_audio: true,
             star_clip_hotkey: "Alt+Shift+F".into(),
+            audio_preset_hotkey: String::new(),
             star_clip_seconds: 30,
             run_as_admin: false,
             storage_limit_gb: 0.0,
@@ -624,6 +630,9 @@ impl Settings {
         if let Some(seconds) = profile.buffer_seconds {
             s.buffer_seconds = seconds;
         }
+        if let Some(preset) = profile.audio_preset.as_ref().and_then(|name| self.audio_presets.iter().find(|p| &p.name == name)) {
+            s.use_audio_preset(preset);
+        }
         if let Some(on) = profile.game_audio {
             s.game_audio = on;
         }
@@ -631,6 +640,21 @@ impl Settings {
             s.vertical_mode = on;
         }
         s.resolved_for(display).sanitized()
+    }
+
+    pub fn use_audio_preset(&mut self, preset: &AudioPreset) {
+        self.audio_sources = preset.sources.clone();
+        self.game_audio = preset.game_audio;
+        self.game_audio_own_track = preset.game_audio_own_track;
+        self.game_audio_volume = preset.game_audio_volume;
+        self.push_to_talk = preset.push_to_talk;
+    }
+
+    /// The preset these settings match, if any.
+    pub fn current_audio_preset(&self) -> Option<usize> {
+        self.audio_presets.iter().position(|p| p.sources == self.audio_sources && p.game_audio == self.game_audio
+            && p.game_audio_own_track == self.game_audio_own_track && p.game_audio_volume == self.game_audio_volume
+            && p.push_to_talk == self.push_to_talk)
     }
 
     pub fn sanitized(mut self) -> Self {
@@ -940,8 +964,28 @@ mod tests {
         s.camera_device = "cam".into();
         assert_eq!(s.camera_box(), Some((0, 0, 606, 340)), "the webcam goes across the top");
         assert!(sample().needs_engine_restart(&s));
-        let profile = GameProfile { exe: "game.exe".into(), name: "Game".into(), quality: None, frame_rate: None, buffer_seconds: None, game_audio: None, vertical: Some(true), auto_record: false, capture_privacy: false };
+        let profile = GameProfile { exe: "game.exe".into(), name: "Game".into(), quality: None, frame_rate: None, buffer_seconds: None, game_audio: None, vertical: Some(true), auto_record: false, capture_privacy: false, audio_preset: None };
         assert_eq!(sample().with_profile(&profile, (1920, 1080, 60)).canvas(), (606, 1080));
+    }
+
+    #[test]
+    fn a_game_profile_switches_audio_preset_and_the_hotkey_cycles_them() {
+        let mut base = sample();
+        let party = AudioPreset { name: "Party".into(), sources: vec![], game_audio: false, game_audio_own_track: true, game_audio_volume: 0.5, push_to_talk: true };
+        let solo = AudioPreset { name: "Solo".into(), sources: base.audio_sources.clone(), game_audio: true, game_audio_own_track: false, game_audio_volume: 1.0, push_to_talk: false };
+        base.audio_presets = vec![party.clone(), solo];
+        base.game_audio = true;
+        base.game_audio_own_track = false;
+        base.game_audio_volume = 1.0;
+        base.push_to_talk = false;
+        assert_eq!(base.current_audio_preset(), Some(1), "the settings match Solo");
+        let profile = GameProfile { exe: "game.exe".into(), name: "Game".into(), quality: None, frame_rate: None, buffer_seconds: None,
+            game_audio: None, vertical: None, auto_record: false, capture_privacy: false, audio_preset: Some("Party".into()) };
+        let playing = base.with_profile(&profile, (1920, 1080, 60));
+        assert!(playing.audio_sources.is_empty() && playing.push_to_talk && !playing.game_audio, "the game uses Party");
+        assert_eq!(playing.current_audio_preset(), Some(0));
+        let gone = GameProfile { audio_preset: Some("Deleted".into()), ..profile };
+        assert_eq!(base.with_profile(&gone, (1920, 1080, 60)).audio_sources, base.audio_sources, "a removed preset changes nothing");
     }
 
     #[test]

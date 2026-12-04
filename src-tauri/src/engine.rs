@@ -56,6 +56,8 @@ struct DiskBuffer {
     finished: Vec<DiskSegment>,
     /// Waiting for the next file, after asking for the current one to finish.
     next_file: Option<Sender<String>>,
+    /// Stopped for a privacy pause, so it starts again, empty, when capture resumes.
+    paused_for_privacy: bool,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -118,6 +120,8 @@ pub struct CardSignal {
 pub enum EngineEvent {
     Status(EngineStatus),
     RecordingSaved(String),
+    /// A recording ended, cleanly or not. Recording-only mode turns the replay buffer back on.
+    RecordingStopped,
     Warning(String),
 }
 
@@ -151,6 +155,8 @@ pub struct Engine {
     disk: Mutex<DiskBuffer>,
     /// When the RAM buffer last started filling, and how long it keeps, which is shorter with the buffer on disk.
     ram: Mutex<(Instant, i64)>,
+    /// When the privacy pause began. The frozen RAM replay holds only what came before it.
+    privacy_since: Mutex<Option<Instant>>,
     /// HDR failed to start on this graphics card, so capture uses SDR until the settings change.
     hdr_blocked: AtomicBool,
     on_event: Box<dyn Fn(EngineEvent) + Send + Sync>,
@@ -178,6 +184,7 @@ impl Engine {
             stopping: AtomicBool::new(false),
             disk: Mutex::new(DiskBuffer::default()),
             ram: Mutex::new((Instant::now(), 0)),
+            privacy_since: Mutex::new(None),
             hdr_blocked: AtomicBool::new(false),
             on_event,
         })
@@ -271,6 +278,21 @@ impl Engine {
         reply.map_err(|_| format!("Capture engine did not answer {cmd}"))?
     }
 
+    /// When the current privacy pause began, if one is on.
+    pub fn privacy_since(&self) -> Option<Instant> {
+        *self.privacy_since.lock().unwrap()
+    }
+
+    /// Tells the engine a beep at these pitches is about to play for this long, so it's kept out of what's
+    /// recorded. It needs no answer and is handled the moment it arrives, even while the engine is saving a clip.
+    pub fn hide_own_tone(&self, pitches: &[f64], seconds: f64) {
+        if let Some(running) = self.running.lock().unwrap().as_mut() {
+            let pitches: Vec<Value> = pitches.iter().map(|pitch| json!({ "pitch": pitch })).collect();
+            let line = format!("{}\n", json!({ "cmd": "hideTone", "pitches": pitches, "seconds": seconds }));
+            let _ = running.stdin.write_all(line.as_bytes()).and_then(|_| running.stdin.flush());
+        }
+    }
+
     fn on_message(&self, line: &str) {
         let Ok(m) = serde_json::from_str::<Value>(line) else { return };
         let active = m["active"].as_bool().unwrap_or(false);
@@ -295,6 +317,9 @@ impl Engine {
                     s.recording_paused = false;
                     s.can_pause_recording = active && m["canPause"].as_bool().unwrap_or(false);
                 });
+                if !active && self.status().recording_only {
+                    (self.on_event)(EngineEvent::RecordingStopped);
+                }
                 if !active {
                     if let Some(file) = self.recording_file.lock().unwrap().take() {
                         if code == 0 { self.note_recording_files(Some(&file), None); }
@@ -637,11 +662,14 @@ impl Engine {
     /// Saves the last `seconds`, or the whole buffer for 0, from the buffer on disk. The file being written is
     /// finished first, so the clip reaches right up to now. Returns None when the disk has nothing yet.
     fn clip_from_disk(&self, seconds: i64, file: &Path) -> Result<Option<()>, String> {
-        let (tx, rx) = channel();
-        self.disk.lock().unwrap().next_file = Some(tx);
-        let split = self.rpc("diskSplit", json!({})).and_then(|_| rx.recv_timeout(DISK_SPLIT_TIMEOUT).map_err(|_| "The buffer on disk did not answer".to_string()));
-        self.disk.lock().unwrap().next_file = None;
-        split?;
+        // Stopped for a privacy pause, every file is already finished.
+        if self.buffer_on_disk() {
+            let (tx, rx) = channel();
+            self.disk.lock().unwrap().next_file = Some(tx);
+            let split = self.rpc("diskSplit", json!({})).and_then(|_| rx.recv_timeout(DISK_SPLIT_TIMEOUT).map_err(|_| "The buffer on disk did not answer".to_string()));
+            self.disk.lock().unwrap().next_file = None;
+            split?;
+        }
         let segments = self.disk.lock().unwrap().finished.clone();
         let Some(last) = segments.last() else { return Ok(None) };
         // The muxer finishes the file in its own process, so its index can arrive a moment later.
@@ -704,14 +732,23 @@ impl Engine {
             // Closing stdin is the shutdown signal. The engine finalizes any recording first.
             drop(stdin);
             let deadline = Instant::now() + STOP_TIMEOUT;
+            let mut finished_cleanly = false;
             while Instant::now() < deadline {
-                if matches!(child.try_wait(), Ok(Some(_))) {
+                if let Ok(Some(exit)) = child.try_wait() {
+                    finished_cleanly = exit.success();
                     break;
                 }
                 thread::sleep(Duration::from_millis(50));
             }
             let _ = child.kill();
             let _ = child.wait();
+            // The engine finalizes a running recording before it exits, so a clean exit means the file is whole even
+            // if its stop event wasn't read in time. One killed here stays on the recovery list.
+            if finished_cleanly {
+                if let Some(file) = self.recording_file.lock().unwrap().take() {
+                    self.note_recording_files(Some(&file), None);
+                }
+            }
         }
         self.pending.lock().unwrap().clear();
         // The buffer on disk goes with the buffer, the same as RAM's does.
@@ -776,9 +813,11 @@ impl Engine {
                 (settings.replay_ram_mb * 8192 / (settings.bitrate_kbps + 320)).min(ram_seconds)
             } else { ram_seconds }
         };
-        let ram_holds = ram_since.elapsed().as_secs_f64().min(estimated_ram as f64);
-        let privacy = self.status().privacy_paused;
-        let from_disk = !privacy && self.buffer_on_disk() && (seconds <= 0 || seconds as f64 > ram_holds - 1.0);
+        // During a privacy pause, RAM stopped filling when the pause began, and the disk keeps its earlier files.
+        let privacy_since = *self.privacy_since.lock().unwrap();
+        let ram_holds = privacy_since.unwrap_or_else(Instant::now).saturating_duration_since(ram_since).as_secs_f64().min(estimated_ram as f64);
+        let disk_has_footage = if privacy_since.is_some() { !self.disk.lock().unwrap().finished.is_empty() } else { self.buffer_on_disk() };
+        let from_disk = disk_has_footage && (seconds <= 0 || seconds as f64 > ram_holds - 1.0);
         let saved_from_disk = from_disk && self.clip_from_disk(seconds, &file)?.is_some();
         if !saved_from_disk {
             let temporary = self.scratch_file("direct-replay.mp4")?;
@@ -1136,7 +1175,10 @@ impl Engine {
         // The disk carries the rest of a long buffer, whether chosen or moved there when memory ran low.
         let s = self.settings.lock().unwrap().clone();
         if s.disk_buffer || ram_seconds < s.buffer_seconds {
-            if let Err(e) = self.start_disk() {
+            if self.privacy_since.lock().unwrap().is_some() {
+                // Nothing worth writing until the privacy pause ends, which starts the disk.
+                self.disk.lock().unwrap().paused_for_privacy = true;
+            } else if let Err(e) = self.start_disk() {
                 (self.on_event)(EngineEvent::Warning(format!("The buffer couldn't be kept on disk, so it's in RAM: {e}")));
                 self.resize_ram(s.buffer_seconds)?;
             }
@@ -1276,12 +1318,14 @@ impl Engine {
         Ok(self.media(&["video-range".as_ref(), file.as_os_str()], true)?.trim() == "hdr")
     }
 
-    pub fn smart_trim_bounds(&self, file: &Path, start: f64, end: f64) -> Option<[f64; 3]> {
+    /// Where a smart trim can copy instead of encode: the first and last copied keyframe, the frame rate, and how
+    /// long after its decode time a keyframe is shown, which is more than 0 with B-frames.
+    pub fn smart_trim_bounds(&self, file: &Path, start: f64, end: f64) -> Option<[f64; 4]> {
         let start = start.to_string();
         let end = end.to_string();
         let answer = self.media(&["smart-bounds".as_ref(), file.as_os_str(), start.as_ref(), end.as_ref()], true).ok()?;
         let mut values = answer.split_whitespace().map(|value| value.parse::<f64>().ok());
-        Some([values.next()??, values.next()??, values.next()??])
+        Some([values.next()??, values.next()??, values.next()??, values.next()??])
     }
 
     /// Runs one afterclip-media.exe job. Background work drops in priority, so it can't compete with a game.
@@ -1385,13 +1429,59 @@ impl Engine {
         let status = self.status();
         if status.state == "starting" { return Err("Wait for capture to finish starting.".into()); }
         let paused = !status.privacy_paused;
-        if status.state == "ready" { self.rpc("capturePrivacy", json!({ "paused": paused }))?; }
+        if status.state == "ready" {
+            // Picture and sound are blocked first, so the pause takes effect at once.
+            self.rpc("capturePrivacy", json!({ "paused": paused }))?;
+        }
+        *self.privacy_since.lock().unwrap() = paused.then(Instant::now);
         if !paused { self.ram.lock().unwrap().0 = Instant::now(); }
         self.update(|s| {
             s.privacy_paused = paused;
             if !paused && s.buffering { s.buffering_since = Some(crate::now_ms() as u128); }
         });
+        if status.state == "ready" {
+            if paused { self.stop_disk_for_privacy(); } else { self.restart_disk_after_privacy(); }
+        }
         Ok(paused)
+    }
+
+    /// The disk stops writing blank footage during a privacy pause. The files it already has stay, so a clip
+    /// longer than RAM can still reach back to before the pause.
+    fn stop_disk_for_privacy(&self) {
+        let _one_at_a_time = self.clip_lock.lock().unwrap();
+        if !self.buffer_on_disk() { return; }
+        if let Err(error) = self.rpc("diskStop", json!({})) {
+            (self.on_event)(EngineEvent::Warning(format!("The buffer on disk kept running during the privacy pause: {error}")));
+            return;
+        }
+        let deadline = Instant::now() + DISK_START_TIMEOUT;
+        while self.buffer_on_disk() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(50));
+        }
+        let mut disk = self.disk.lock().unwrap();
+        if disk.active { return; }
+        disk.paused_for_privacy = true;
+        if let Some(last) = disk.current.take().filter(|path| path.is_file()) {
+            disk.finished.push(DiskSegment::new(last, 0.0, Instant::now()));
+        }
+    }
+
+    /// Like RAM, the disk starts empty after a privacy pause, so no clip joins footage from either side of it.
+    fn restart_disk_after_privacy(&self) {
+        let _one_at_a_time = self.clip_lock.lock().unwrap();
+        {
+            let mut disk = self.disk.lock().unwrap();
+            if !disk.paused_for_privacy { return; }
+            *disk = DiskBuffer::default();
+        }
+        let _ = fs::remove_dir_all(self.disk_dir());
+        if let Err(error) = self.start_disk() {
+            let buffer_seconds = self.settings.lock().unwrap().buffer_seconds;
+            (self.on_event)(EngineEvent::Warning(format!("The buffer couldn't be kept on disk, so it's in RAM: {error}")));
+            if let Err(error) = self.resize_ram(buffer_seconds) {
+                (self.on_event)(EngineEvent::Warning(format!("The replay buffer couldn't grow back after the privacy pause: {error}")));
+            }
+        }
     }
 
     pub fn pause_recording(&self) -> Result<(), String> {

@@ -60,7 +60,18 @@ pub fn capture_incidents(core: tauri::State<Shared>) -> Value {
     json!(core.activity.history.lock().unwrap().incidents)
 }
 
-#[tauri::command]
+/// Past sessions, newest first, each with how many clips are still in the library from it.
+#[tauri::command(async)]
 pub fn session_history(core: tauri::State<Shared>) -> Value {
-    json!(core.activity.history.lock().unwrap().sessions)
+    let sessions = core.activity.history.lock().unwrap().sessions.clone();
+    let mut times: Vec<f64> = {
+        let mut catalogue = core.catalogue.lock().unwrap();
+        catalogue.entries(&core.engine).filter(|entry| entry.kind == "clip").map(|entry| entry.modified).collect()
+    };
+    times.sort_by(f64::total_cmp);
+    let counted = |session: &Session| {
+        times.partition_point(|t| *t <= session.end_ms) - times.partition_point(|t| *t < session.start_ms)
+    };
+    sessions.iter().map(|session| json!({ "name": session.name, "startMs": session.start_ms, "endMs": session.end_ms,
+        "clips": counted(session) })).collect()
 }

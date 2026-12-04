@@ -175,7 +175,34 @@ static bool indexedIdr(AVFormatContext *in, const AVStream *video, const AVIndex
 	return false;
 }
 
-// This path needs a reliable video index and closed, presentation-order GOPs. Other files use full precise export.
+// The presentation time of the video packet an index entry points at, read from where the demuxer is now. Packets
+// before it are skipped, up to a few GOPs' worth. Every other stream is discarded first.
+static bool indexedPts(AVFormatContext *in, const AVStream *video, const AVIndexEntry *entry, int64_t &pts)
+{
+	AVPacket *packet = av_packet_alloc();
+	bool found = false;
+	for (int read = 0; entry && packet && read < 2000 && av_read_frame(in, packet) >= 0; ++read) {
+		const bool isVideo = packet->stream_index == video->index;
+		const int64_t pos = packet->pos;
+		found = isVideo && pos == entry->pos && packet->pts != AV_NOPTS_VALUE;
+		pts = packet->pts;
+		av_packet_unref(packet);
+		if (found || (isVideo && pos > entry->pos))
+			break;
+	}
+	av_packet_free(&packet);
+	return found;
+}
+
+// The demuxer seeks by presentation time, so this lands on the keyframe shown at that time, or the one before.
+static bool keyframePts(AVFormatContext *in, const AVStream *video, const AVIndexEntry *entry, int64_t shownAt, int64_t &pts)
+{
+	return entry && av_seek_frame(in, video->index, shownAt, AVSEEK_FLAG_BACKWARD) >= 0 && indexedPts(in, video, entry, pts);
+}
+
+// This path needs a reliable video index and GOPs that start at IDR frames, which are closed. B-frames are fine: the
+// IDR frames' reorder delay is printed too, so the re-encoded ends can be timed to match the copied middle.
+// Other files use full precise export.
 static int cmdSmartBounds(const std::string &path, double start, double end)
 {
 	AVFormatContext *in = openInput(path);
@@ -184,8 +211,10 @@ static int cmdSmartBounds(const std::string &path, double start, double end)
 	AVStream *video = nullptr;
 	for (unsigned i = 0; i < in->nb_streams; ++i) {
 		AVStream *stream = in->streams[i];
-		if (stream->codecpar->codec_type != AVMEDIA_TYPE_VIDEO)
+		if (stream->codecpar->codec_type != AVMEDIA_TYPE_VIDEO) {
+			stream->discard = AVDISCARD_ALL;
 			continue;
+		}
 		if (video) {
 			avformat_close_input(&in);
 			return 1;
@@ -193,23 +222,31 @@ static int cmdSmartBounds(const std::string &path, double start, double end)
 		video = stream;
 	}
 	if (!video || !strstr(in->iformat->name, "mov") || video->codecpar->codec_id != AV_CODEC_ID_H264 ||
-	    video->codecpar->format != AV_PIX_FMT_YUV420P || video->codecpar->video_delay != 0 ||
-	    video->start_time != 0 || in->start_time != 0 || video->codecpar->field_order > AV_FIELD_PROGRESSIVE) {
+	    video->codecpar->format != AV_PIX_FMT_YUV420P || video->start_time != 0 || in->start_time != 0 ||
+	    video->codecpar->field_order > AV_FIELD_PROGRESSIVE) {
 		avformat_close_input(&in);
 		return 1;
 	}
 	const double fps = av_q2d(video->avg_frame_rate);
+	const double timeBase = av_q2d(video->time_base);
+	const int entries = avformat_index_get_entries_count(video);
+	// Index times are decode times. A keyframe is shown this much later, which is 0 without B-frames. The first
+	// sample is the first keyframe, read straight after opening.
+	int64_t delay = -1;
+	const AVIndexEntry *first = entries > 0 ? avformat_index_get_entry(video, 0) : nullptr;
+	int64_t firstPts = 0;
+	if (first && (first->flags & AVINDEX_KEYFRAME) && indexedPts(in, video, first, firstPts))
+		delay = firstPts - first->timestamp;
 	double beginGop = -1, endGop = -1;
 	const AVIndexEntry *beginKey = nullptr, *endKey = nullptr;
+	int beginIndex = 0, endIndex = 0;
 	int64_t lastTimestamp = AV_NOPTS_VALUE;
-	const int entries = avformat_index_get_entries_count(video);
-	for (int i = 0; fps > 0 && i < entries; ++i) {
+	for (int i = 0; fps > 0 && delay >= 0 && i < entries; ++i) {
 		const AVIndexEntry *entry = avformat_index_get_entry(video, i);
 		if (!entry)
 			break;
-		const double timestamp = entry->timestamp * av_q2d(video->time_base);
-		if (lastTimestamp != AV_NOPTS_VALUE &&
-		    fabs((entry->timestamp - lastTimestamp) * av_q2d(video->time_base) * fps - 1.0) > 0.05) {
+		const double timestamp = (entry->timestamp + delay) * timeBase;
+		if (lastTimestamp != AV_NOPTS_VALUE && fabs((entry->timestamp - lastTimestamp) * timeBase * fps - 1.0) > 0.05) {
 			beginGop = -1;
 			break;
 		}
@@ -220,17 +257,24 @@ static int cmdSmartBounds(const std::string &path, double start, double end)
 			if (beginGop < 0) {
 				beginGop = timestamp;
 				beginKey = entry;
+				beginIndex = i;
 			}
 			endGop = timestamp;
 			endKey = entry;
+			endIndex = i;
 		}
 	}
+	// Both cut points must be shown exactly the delay after they're decoded, with one frame for every sample between.
+	int64_t beginPts = 0, endPts = 0;
 	const bool safe = beginGop >= 0 && endGop - beginGop >= (std::max)(3.0, (end - start) * 0.75) &&
-		indexedIdr(in, video, beginKey) && indexedIdr(in, video, endKey);
+		endIndex - beginIndex == llround((endGop - beginGop) * fps) && indexedIdr(in, video, beginKey) &&
+		indexedIdr(in, video, endKey) && keyframePts(in, video, beginKey, beginKey->timestamp + delay, beginPts) &&
+		beginPts == beginKey->timestamp + delay && keyframePts(in, video, endKey, endKey->timestamp + delay, endPts) &&
+		endPts == endKey->timestamp + delay;
 	avformat_close_input(&in);
 	if (!safe)
 		return 1;
-	printf("%.9f %.9f %.9f\n", beginGop, endGop, fps);
+	printf("%.9f %.9f %.9f %.9f\n", beginGop, endGop, fps, delay * timeBase);
 	return 0;
 }
 

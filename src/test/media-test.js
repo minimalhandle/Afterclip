@@ -41,6 +41,19 @@ try {
     check(`trim ${want}s moov at the front`, fs.readFileSync(out).subarray(0, 4096).includes('moov'));
   }
 
+  // Smart trim: the copied middle runs from the first keyframe after the start to the last before the end, and
+  // B-frames report the keyframes' reorder delay. Open GOPs can't be copied cleanly, so they're refused.
+  const bounds = (file) => { const r = run('smart-bounds', file, '3.3', '20.7'); return r.status === 0 ? r.stdout.trim().split(/\s+/).map(Number) : null; };
+  const withB = bounds(input);
+  check('smart trim accepts B-frames with their delay', withB && withB[0] === 4 && withB[1] === 20 && withB[2] === 60 && Math.abs(withB[3] - 2 / 60) < 1e-6, `${withB}`);
+  const noB = f('no-b.mp4');
+  execFileSync(ffmpeg, ['-hide_banner', '-loglevel', 'error', '-y', '-i', input, '-c:v', 'libx264', '-g', '60', '-bf', '0', '-c:a', 'copy', noB]);
+  const withoutB = bounds(noB);
+  check('smart trim without B-frames has no delay', withoutB && withoutB[0] === 4 && withoutB[1] === 20 && withoutB[3] === 0, `${withoutB}`);
+  const openGop = f('open-gop.mp4');
+  execFileSync(ffmpeg, ['-hide_banner', '-loglevel', 'error', '-y', '-i', input, '-c:v', 'libx264', '-bf', '2', '-x264-params', 'open-gop=1:keyint=60', '-c:a', 'copy', openGop]);
+  check('smart trim refuses open GOPs', bounds(openGop) === null);
+
   const covers = (earlier, later) => run('covers', earlier, later).stdout.trim();
   check('a longer replay covers the saved video and audio packets', covers(f('t5.mp4'), f('t10.mp4')) === 'covered');
   check('a rolled-over replay does not cover the start of the saved clip', covers(f('t10.mp4'), f('t5.mp4')) === 'uncovered');

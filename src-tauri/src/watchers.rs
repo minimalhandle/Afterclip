@@ -79,6 +79,8 @@ pub(crate) fn watch_push_to_talk(core: Shared) {
 }
 
 pub(crate) const MEMORY_CHECK_EVERY: Duration = Duration::from_secs(5);
+// A privacy pause is easy to forget, so a reminder comes this long after it starts and again as often after that.
+pub(crate) const PRIVACY_REMIND_AFTER: Duration = Duration::from_secs(15 * 60);
 // Two low readings in a row, so a moment's spike while a game loads doesn't count.
 pub(crate) const LOW_MEMORY_READINGS: u32 = 2;
 // Free memory below the larger of these is low. Windows starts paging the game out not far below it.
@@ -92,8 +94,10 @@ pub(crate) const MOVE_RETRY_AFTER: Duration = Duration::from_secs(60);
 /// buffer is lost, and it goes back into RAM the next time capture restarts, such as when the game closes.
 pub(crate) fn watch_memory(core: Shared) {
     let mut low_readings = 0;
+    let mut privacy_reminded: Option<Instant> = None;
     while !core.quitting.load(Ordering::SeqCst) {
         thread::sleep(MEMORY_CHECK_EVERY);
+        remind_privacy(&core, &mut privacy_reminded);
         // Files on disk are also checked here, so none outlives the buffer by more than a few seconds.
         if core.engine.buffer_on_disk() {
             core.engine.prune_disk();
@@ -126,6 +130,25 @@ pub(crate) fn watch_memory(core: Shared) {
             }
         }
     }
+}
+
+/// Reminds that privacy pause is still on, since nothing is being kept for clips while it is.
+fn remind_privacy(core: &Core, reminded: &mut Option<Instant>) {
+    let Some(since) = core.engine.privacy_since() else {
+        *reminded = None;
+        return;
+    };
+    let last = reminded.filter(|at| *at >= since).unwrap_or(since);
+    if last.elapsed() < PRIVACY_REMIND_AFTER {
+        return;
+    }
+    *reminded = Some(Instant::now());
+    let minutes = since.elapsed().as_secs() / 60;
+    let message = format!("Privacy pause has been on for {minutes} minutes, so nothing is being kept for clips.");
+    if core.settings.lock().unwrap().toast_enabled {
+        win32::show_toast(&message);
+    }
+    let _ = core.app.emit("feedback", json!({ "kind": "privacy-reminder", "ok": true, "message": message }));
 }
 
 // Readings while listening, and checks for whether to listen at all, which cost more.

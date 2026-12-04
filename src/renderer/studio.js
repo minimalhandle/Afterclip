@@ -112,20 +112,36 @@ api.invoke('capture-baseline').then((baseline) => {
   drawCaptureReports();
 }).catch((error) => note(error.message, true));
 
+/** Adds the change from the earlier report, green when it went down and red when it went up. Changes under 5%,
+ * or of a single frame, are noise and stay plain. */
+function markChange(cell, before, after) {
+  if (!Number.isFinite(before) || !Number.isFinite(after)) return;
+  const change = after - before;
+  const share = before ? change / before : (change ? Infinity : 0);
+  if (Math.abs(share) < 0.05 || Math.abs(change) < 1.5) return;
+  const delta = document.createElement('span');
+  delta.className = change < 0 ? 'delta better' : 'delta worse';
+  delta.textContent = Number.isFinite(share) ? ` ${change < 0 ? '−' : '+'}${Math.round(Math.abs(share) * 100)}%` : ' new';
+  cell.append(delta);
+}
+
 function drawCaptureReports() {
   const reports = [captureBaseline ? ['Baseline', captureBaseline] : ['Previous', previousReport],
     ['Latest', latestReport]].filter(([, report]) => report);
   if (!reports.length) return;
   const mib = (bytes) => `${(bytes / 1048576).toFixed(1)} MiB`;
+  // The third entry, where there is one, is the number compared. Lower is better for all of them.
   const rows = [
     ['Build', (r) => `${r.version} · ${new Date(r.measuredAt).toLocaleString()}`],
     ['Capture', (r) => `${r.width}×${r.height} at ${r.fps} FPS · ${r.encoder ?? 'Encoder unavailable'}`],
     ['Buffer', (r) => `${r.bufferSeconds}s on ${r.diskBuffer ? 'disk' : 'RAM'}`],
     ['Recording', (r) => r.recording ? `${r.pauseable ? 'Pause enabled' : 'Shared encoder'}${r.separateWebcam ? ' · Separate webcam' : ''}` : 'Idle'],
-    ['Capture CPU', (r) => `${r.cpu.toFixed(1)}%`], ['Peak capture memory', (r) => `${r.peakMemoryMb} MiB`],
-    ['Lagged / skipped frames', (r) => `${r.laggedFrames} / ${r.skippedFrames}`],
-    ['Buffer data written', (r) => mib(r.bufferWriteBytes)], ['Capture process I/O writes', (r) => mib(r.processWriteBytes)],
-    ['Replay saved in', (r) => `${r.saveMs} ms · ${mib(r.clipBytes)}`],
+    ['Capture CPU', (r) => `${r.cpu.toFixed(1)}%`, (r) => r.cpu],
+    ['Peak capture memory', (r) => `${r.peakMemoryMb} MiB`, (r) => r.peakMemoryMb],
+    ['Lagged / skipped frames', (r) => `${r.laggedFrames} / ${r.skippedFrames}`, (r) => r.laggedFrames + r.skippedFrames],
+    ['Buffer data written', (r) => mib(r.bufferWriteBytes), (r) => r.bufferWriteBytes],
+    ['Capture process I/O writes', (r) => mib(r.processWriteBytes), (r) => r.processWriteBytes],
+    ['Replay saved in', (r) => `${r.saveMs} ms · ${mib(r.clipBytes)}`, (r) => r.saveMs],
   ];
   const result = document.createElement('table');
   const header = result.createTHead().insertRow();
@@ -133,10 +149,11 @@ function drawCaptureReports() {
     const cell = document.createElement('th'); cell.textContent = heading; header.append(cell);
   }
   const body = result.createTBody();
-  for (const [label, value] of rows) {
+  for (const [label, value, measure] of rows) {
     const row = body.insertRow();
     row.insertCell().textContent = label;
     for (const [, report] of reports) row.insertCell().textContent = value(report);
+    if (measure && reports.length === 2) markChange(row.cells[2], measure(reports[0][1]), measure(reports[1][1]));
   }
   $('capture-reports').replaceChildren(result);
 }

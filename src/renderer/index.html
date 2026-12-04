@@ -477,6 +477,7 @@
       <div class="setting"><div class="setting-text"><div class="setting-name">Lagged while rendering</div><div class="setting-desc">The GPU was too busy, usually with the game.</div></div><div id="stat-render" class="stat"></div></div>
       <div class="setting"><div class="setting-text"><div class="setting-name">Capture CPU</div><div class="setting-desc">The capture engine's share of your CPU.</div></div><div id="stat-cpu" class="stat"></div></div>
       <div class="setting"><div class="setting-text"><div class="setting-name">Capture memory</div><div class="setting-desc">Mostly your buffer.</div></div><div id="stat-memory" class="stat"></div></div>
+      <div class="setting"><div class="setting-text"><div class="setting-name">Replay in memory</div><div class="setting-desc">The buffer held in RAM, and how much of the game it covers so far.</div></div><div id="stat-replay" class="stat"></div></div>
       <div class="setting"><div class="setting-text"><div class="setting-name">Free disk space</div><div class="setting-desc">On your save location.</div></div><div id="stat-disk" class="stat"></div></div>
     </div>
   </div>
@@ -544,6 +545,10 @@
       <div class="setting">
         <div class="setting-text"><div class="setting-name">Save and star</div><div class="setting-desc">Save a clip and add it to your favourites, so clean-up never removes it.</div></div>
         <input id="starClipHotkey" readonly aria-label="Save and star hotkey" class="key-field">
+      </div>
+      <div class="setting">
+        <div class="setting-text"><div class="setting-name">Next audio preset</div><div class="setting-desc">Switch to your next saved audio preset, such as from party chat to game only.</div></div>
+        <input id="audioPresetHotkey" readonly aria-label="Next audio preset hotkey" class="key-field">
       </div>
       <div class="setting">
         <div class="setting-text"><div class="setting-name">Save and star length</div></div>

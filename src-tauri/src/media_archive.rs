@@ -307,7 +307,7 @@ pub fn run_media_archive(core: tauri::State<Shared>) -> Result<usize, String> {
 
 #[tauri::command(async)]
 pub fn bring_media_back(core: tauri::State<Shared>, payload: String) -> Result<String, String> {
-    let _slot = heavy_work::enter(true);
+    let _slot = heavy_work::enter();
     let _operation = core
         .archive
         .operation

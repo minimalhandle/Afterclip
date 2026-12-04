@@ -10,6 +10,9 @@
 .instant-replay #replay-error { position: absolute; padding: 8px; background: var(--surface); }
 #capture-reports table { border-collapse: collapse; width: 100%; text-align: left; }
 #capture-reports :is(th, td) { padding: 5px 8px; border-bottom: 1px solid var(--line); }
+#capture-reports .delta { margin-left: 4px; font-weight: 600; }
+#capture-reports .delta.better { color: var(--ok); }
+#capture-reports .delta.worse { color: var(--rec); }
 [hidden] { display: none !important; }
 html, body { height: 100%; }
 body { margin: 0; background: var(--bg); color: var(--text); font: 13px/1.4 "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif; overflow: hidden; user-select: none; }

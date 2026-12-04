@@ -890,7 +890,8 @@ const TONE_RATE: u32 = 48000;
 /// because opening a device mid-game is when a sound is most likely to break up.
 fn tone_samples(frequencies: &[f64]) -> Vec<i16> {
     let ms = |v: f64| (TONE_RATE as f64 * v / 1000.0) as usize;
-    let (lead, tone, attack, gap) = (ms(30.0), ms(100.0), ms(6.0), ms(10.0));
+    // A 15 ms attack keeps the beep's pitch narrow enough for the engine to remove it from what it records.
+    let (lead, tone, attack, gap) = (ms(30.0), ms(100.0), ms(15.0), ms(10.0));
     let mut samples = vec![0i16; lead];
     for freq in frequencies {
         for i in 0..tone {
@@ -904,6 +905,11 @@ fn tone_samples(frequencies: &[f64]) -> Vec<i16> {
     }
     samples.extend(std::iter::repeat_n(0i16, lead));
     samples
+}
+
+/// How long a beep lasts, with the silence at its ends.
+pub fn tone_seconds(frequencies: &[f64]) -> f64 {
+    tone_samples(frequencies).len() as f64 / TONE_RATE as f64
 }
 
 /// Plays beeps without a window, since this is the only confirmation a player gets in a fullscreen game.

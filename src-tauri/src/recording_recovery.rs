@@ -39,7 +39,7 @@ pub fn interrupted_recordings(core: tauri::State<Shared>) -> Vec<PathBuf> {
 
 #[tauri::command(async)]
 pub fn recover_recording(core: tauri::State<Shared>, payload: PathBuf) -> Result<String, String> {
-    let _slot = heavy_work::enter(true);
+    let _slot = heavy_work::enter();
     let journal = &core.engine.recording_journal;
     if !journal.files(core.engine.recording_file().as_deref()).contains(&payload) {
         return Err("Choose an interrupted recording from the recovery list.".into());
@@ -53,7 +53,7 @@ pub fn recover_recording(core: tauri::State<Shared>, payload: PathBuf) -> Result
 
 #[tauri::command(async)]
 pub fn dismiss_interrupted_recording(core: tauri::State<Shared>, payload: PathBuf) -> Result<(), String> {
-    let _slot = heavy_work::enter(true);
+    let _slot = heavy_work::enter();
     let journal = &core.engine.recording_journal;
     if journal.files(core.engine.recording_file().as_deref()).contains(&payload) {
         journal.change(Some(&payload), None)?;
