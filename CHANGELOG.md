@@ -5,30 +5,31 @@ update itself. Each version starts with `## ` and its number. Lines that start w
 
 ## 1.9.0
 
-- Replay uses one encoded packet buffer for clips, checkpoints and privacy pause. The disk buffer caches segment lengths on first read and uses its own timestamps to expire old files.
-- Capture cards are checked on a fixed timer. A steady signal uses fewer GPU reads, and signal recovery and previews use faster checks.
-- The export worker sleeps when its queue is empty or paused. Game audio reuses device connections and refreshes them when Windows reports a change.
-- The library filters media and sorts just the requested page before building its rows.
-- Save a capture performance baseline in Tools and compare it with a later run, including the build version.
-- Exports, backups and archiving take turns so they put less pressure on capture. Library previews keep loading during an export, one at a time.
-- Set a replay RAM budget or pause the replay buffer during full recordings to save memory and disk writes.
-- View capture interruptions in Tools and reopen earlier sessions from View all.
-- Pause picture and sound from the tray, panel or a hotkey. The pre-pause replay, including the disk buffer, can still be saved while paused, and the disk buffer stops writing until you resume.
-- Precise trims on supported H.264 files, including ones with B-frames, copy the middle of the clip and encode only the boundary frames and audio.
-- Tools can recover a playable copy of an interrupted recording when the file contains recoverable video.
-- Save and apply named audio routing presets in Audio settings.
-- Starting a recording is silent, so Afterclip's start beep stays out of recordings and replay clips. The recording indicator and stop beep still work.
-- Saving a clip, screenshot or recording updates that file in the library without rescanning every media folder. Stream Deck actions that use the latest clip find it without sorting the library.
-- Afterclip skips background disk-space checks when low-space warnings are off and no recording is running. The game picker refreshes only while its settings pane is open and focused.
-- Precise trims, edits and shares encode on your graphics card when no game or recording is running, which is several times faster and leaves your CPU free. They fall back to the CPU automatically if the card's encoder is busy or missing.
-- Afterclip's own beeps are filtered out of the microphone and desktop audio it records, so they no longer show up at the start of clips and recordings.
-- A reminder appears when privacy pause has been on for 15 minutes, and every 15 minutes after that.
-- If a recording was cut off by a crash or power cut, Afterclip offers to recover it the next time it starts.
-- Game profiles can switch to one of your audio presets while that game runs. A new hotkey, Next audio preset, steps through your presets.
-- Session history in View all shows how many clips each session saved, and the filter chip names the session you're looking at.
-- The capture performance comparison in Tools marks each change from the baseline in green when it improved and red when it got worse.
-- Performance in Settings shows how much memory the replay buffer is using and how many minutes of play it holds.
-- The library opens faster with large clip folders, because file sizes and dates come from the folder listing.
+- Privacy pause: a new eye button beside the mic on the home panel, Pause capture for privacy in the tray menu, or a hotkey you set in Settings > Controls blocks picture and sound until you resume. A running recording gets blank video and silence for that time. The button lights up while capture is paused, and the tray tooltip shows Privacy paused.
+- While privacy pause is on, you can still save the replay from before the pause, including footage from Keep the buffer on disk. The disk buffer stops writing during the pause, and the replay starts fresh when you resume.
+- A reminder appears when privacy pause has been on for 15 minutes, and every 15 minutes after that. You can't start a recording, take a screenshot or change settings that restart capture until you resume.
+- Afterclip's own beeps are filtered out of the microphone and desktop audio it records, so they no longer show up in clips and recordings. You still hear them.
+- Starting a recording no longer beeps, so the start beep stays out of recordings and replay clips. The stop beep still plays, and the Beeps setting in Settings > General now describes this.
+- Precise trims, edits and shares encode on your graphics card when no game or recording is running. This is several times faster and leaves your CPU free. If the card's encoder is busy or missing, Afterclip uses the CPU instead.
+- Faster precise trims: most H.264 clips, including ones with B-frames, now copy the middle of the clip and only re-encode the frames at each cut.
+- If a recording was cut off by a crash or power cut, Afterclip offers to recover it the next time it starts. Choose Recover to save a playable copy in your recordings. The original file is left as it is.
+- Interrupted recordings, in Tools: choose Check for recordings, then Recover copy to save a playable copy, or Dismiss to take a recording off the list.
+- Audio presets, in Settings > Audio: Save current audio setup saves your sources, track settings, volumes, game audio and push-to-talk under a name. Choose a preset and Apply to switch back to it, or Remove to delete it.
+- Game profiles in Settings > Games can switch to one of your audio presets while that game runs.
+- Next audio preset, a new hotkey in Settings > Controls, switches to your next saved audio preset and shows its name. Presets can't be switched during a recording.
+- Replay memory budget, in Settings > Video, limits how much RAM the replay buffer uses. Leave it at 0 for automatic sizing. Settings shows how much replay time fits in your budget at your current bitrate. Changing the budget restarts capture, which clears the buffer.
+- Recording-only mode, in Settings > Video under Recordings, turns off the replay buffer while you record to save memory and disk writes. The buffer starts fresh when the recording stops.
+- Session history in View all lets you go back to earlier sessions. Each entry shows its game, when it started and how many clips it saved, and the filter chip shows which session you're looking at. Recordings made outside a game now count as sessions too.
+- Capture interruption history, in Tools: Show capture history lists times when the capture card lost its signal, a game fell back to monitor capture, the encoder changed, or capture stopped with an error and came back.
+- Capture performance report: Save latest as baseline keeps a result so you can compare later runs with it, even after a restart. The report now shows the build version and when each test ran, and marks each change from the baseline in green when it improved or red when it got worse.
+- Performance in Settings shows a new Replay in memory line: how much memory the replay buffer is using and how many minutes of play it holds.
+- The library opens faster with large clip folders, and saving a clip, screenshot or recording no longer makes Afterclip scan every media folder again. Stream Deck actions that use your latest clip find it faster.
+- Exports, shares, backups and archiving now take turns instead of running at the same time, so they put less pressure on capture. Thumbnails and previews in the library keep loading during an export, one at a time.
+- Capture cards: Afterclip checks a steady picture less often, which means less work for your graphics card. It checks more often while waiting for a signal or showing the preview.
+- Afterclip does less work in the background: game audio reuses its device connections and updates them when Windows reports a device change, the batch export queue sleeps when it has nothing to do, free-space checks are skipped when low-space warnings are off and nothing is recording, and the game picker only refreshes while its settings page is open and focused.
+- Long clips from the disk buffer should save a little faster, and old buffer files are cleaned up more reliably.
+- Watch instant replay now shares a line with the hotkey hint, so five clips fit on the home panel again without scrolling.
+- The game picker in Settings > Games fills in as soon as you open it.
 
 ## 1.8.0
 
