@@ -331,7 +331,10 @@ pub(crate) fn watch_engine(core: Shared) {
                 if old != new { core.activity.incident(format!("Encoder changed from {old} to {new}")); }
             }
             previous_encoder = in_use.clone();
-            let software_gpu = core.engine.on_software_gpu();
+            // A test copy on a machine with no graphics card (GitHub's) is told the software renderer is all there
+            // is, so it doesn't restart capture, and empty the buffer, to look for one.
+            let software_gpu = core.engine.on_software_gpu()
+                && !(api::is_test_instance() && std::env::var_os("AFTERCLIP_TEST_NO_GPU").is_some());
             let chosen = core.settings.lock().unwrap().encoder.clone();
             // Only a proper graphics driver counts, and only the best encoder seen, so a later fallback shows.
             if let Some(e) = in_use.as_deref().filter(|e| *e != "obs_x264" && !software_gpu) {

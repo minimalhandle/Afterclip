@@ -126,10 +126,16 @@ jobs:
           New-Item -Path 'HKLM:\SOFTWARE\Afterclip' -Force | Out-Null
           New-ItemProperty -Path 'HKLM:\SOFTWARE\Afterclip' -Name AllowElevatedTestCopies -PropertyType DWord -Value 1 -Force | Out-Null
       - name: End-to-end
+        env:
+          AFTERCLIP_TEST_NO_GPU: 1 # there's no graphics card to wait for, so capture mustn't restart to look for one
         run: npm run test:e2e
       - name: Buffer on disk
         if: ${{ !cancelled() }}
+        env:
+          AFTERCLIP_TEST_NO_GPU: 1
         run: npm run test:disk
       - name: Privacy pause and recording-only mode
         if: ${{ !cancelled() }}
+        env:
+          AFTERCLIP_TEST_NO_GPU: 1
         run: npm run test:privacy
