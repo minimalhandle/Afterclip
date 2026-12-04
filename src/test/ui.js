@@ -114,6 +114,11 @@ async function checkEditing(panel, output, api) {
     const [red, , blue] = colorAtStart(precise);
     check('precise trim starts after the cut even between keyframes', blue > 200 && red < 35);
     check('precise trim keeps the chosen duration and both audio tracks', Math.abs(lengthOf(precise) - 1.8) < 0.06 && audioTracks(precise) === 2);
+    // With no game running, a precise export encodes on the graphics card. x264 writes its name into what it makes,
+    // so a CPU encode shows. Only checked where nvidia-smi says there's an NVIDIA card to use.
+    if (spawnSync('nvidia-smi', ['-L'], { windowsHide: true }).status === 0) {
+      check('a precise export encodes on the graphics card', !fs.readFileSync(precise).includes('x264 - core'));
+    }
   } finally { share.close(); }
 
   const second = path.join(folder, 'Second highlight.mp4');

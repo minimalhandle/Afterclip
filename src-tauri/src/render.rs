@@ -72,7 +72,8 @@ impl Drop for WorkDir {
 /// tried once more on the CPU.
 fn ffmpeg(core: &Core, folder: &WorkDir, args: &[OsString]) -> Result<(), String> {
     match (run_ffmpeg(core, folder, args), software_fallback(args)) {
-        (Err(_), Some((at, length, software))) => {
+        (Err(error), Some((at, length, software))) => {
+            core.log_ui(&format!("the graphics card's encoder failed, so the export runs on the CPU: {error}"));
             let mut retry = args.to_vec();
             retry.splice(at..at + length, software.iter().map(OsString::from));
             run_ffmpeg(core, folder, &retry)
@@ -151,7 +152,9 @@ fn working_gpu(core: &Core, hdr: bool) -> Option<&'static [&'static str]> {
 fn video_encoder(core: &Core, args: &mut Vec<OsString>, hdr: bool) {
     let software = if hdr { X265_HDR } else { X264 };
     let gpu = if on_game_or_recording(core) { None } else { working_gpu(core, hdr) };
-    push(args, gpu.unwrap_or(software));
+    let chosen = gpu.unwrap_or(software);
+    core.log_ui(&format!("export encodes with {}", chosen[1]));
+    push(args, chosen);
 }
 
 /// Where these arguments name a hardware encoder: its position, length and the software encoder to use instead.
