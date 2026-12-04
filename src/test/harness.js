@@ -51,6 +51,25 @@ if ($r.L -le $s.Left -and $r.T -le $s.Top -and $r.R -ge $s.Right -and $r.B -ge $
   }
 }
 
+/** Prints what a test copy of Afterclip said before it failed to start, which is all there is to go on in CI. */
+function explainFailedStart(home, exited, printed) {
+  console.error(`Afterclip didn't start. ${exited === null ? 'It was still running.' : `It exited with ${exited}.`}`);
+  if (printed.trim()) console.error(`--- its output ---
+${printed.trim()}`);
+  const logs = [];
+  const look = (folder) => {
+    for (const entry of fs.readdirSync(folder, { withFileTypes: true })) {
+      const where = path.join(folder, entry.name);
+      if (entry.isDirectory()) look(where);
+      else if (entry.name.endsWith('.log')) logs.push(where);
+    }
+  };
+  look(home);
+  for (const log of logs) console.error(`--- ${path.relative(home, log)} ---
+${fs.readFileSync(log, 'utf8').slice(-4000).trim()}`);
+  if (!logs.length) console.error('It wrote no logs.');
+}
+
 /** Starts Afterclip hidden with these settings, and resolves when its buffer is running. */
 async function startApp(settings) {
   refuseIfFullscreenAppRunning();
@@ -64,10 +83,20 @@ async function startApp(settings) {
   const { version } = JSON.parse(fs.readFileSync(path.join(__dirname, '..', '..', 'package.json'), 'utf8'));
   fs.writeFileSync(path.join(userData, 'settings.json'), JSON.stringify({ outputDir: output, screenshotHotkey: '', seenVersion: version, bufferOnlyInGames: false, extendOnDoublePress: false, ...settings }));
   // AFTERCLIP_HOME makes this a separate test copy, with its own folders and port, beside any real running app.
-  const app = spawn(exe, [], { stdio: 'ignore', env: { ...process.env, AFTERCLIP_HOME: home, AFTERCLIP_API_PORT: TEST_PORT } });
+  const app = spawn(exe, [], { stdio: ['ignore', 'pipe', 'pipe'], env: { ...process.env, AFTERCLIP_HOME: home, AFTERCLIP_API_PORT: TEST_PORT } });
+  let printed = '';
+  for (const stream of [app.stdout, app.stderr]) stream.on('data', (chunk) => { printed = (printed + chunk).slice(-8000); });
+  let exited = null;
+  app.on('exit', (code, signal) => { exited = signal ?? code; });
 
   const tokenFile = path.join(userData, 'api-token.txt');
-  await waitFor(() => fs.existsSync(tokenFile), 20000, 'API token');
+  try {
+    await waitFor(() => fs.existsSync(tokenFile) || exited !== null, 20000, 'API token');
+    if (!fs.existsSync(tokenFile)) throw new Error('Afterclip exited before it was ready');
+  } catch (error) {
+    explainFailedStart(home, exited, printed);
+    throw error;
+  }
   const token = fs.readFileSync(tokenFile, 'utf8').trim();
   const call = (route, method = 'GET') => fetch(`${API_BASE}${route}`, { method, headers: { Authorization: `Bearer ${token}` } });
   const api = {
