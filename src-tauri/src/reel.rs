@@ -103,6 +103,10 @@ pub fn watch(core: Shared) {
     while !core.quitting.load(Ordering::SeqCst) {
         let wanted = core.settings.lock().unwrap().weekly_reel;
         if wanted && !on_game_or_recording(&core) && now_ms() - last_made() >= WEEK_MS {
+            let Some(_slot) = heavy_work::try_background() else {
+                thread::sleep(CHECK_EVERY);
+                continue;
+            };
             // Remembered first, so a reel that fails isn't tried again every few minutes.
             remember_made();
             match make(&core) {
@@ -124,6 +128,8 @@ pub fn make_weekly_reel(core: tauri::State<Shared>) -> Result<Option<Reel>, Stri
     if on_game_or_recording(&core) {
         return Err("Close your game, or stop recording, first.".into());
     }
+    let _slot = heavy_work::enter(true);
+    if on_game_or_recording(&core) { return Err("Close your game, or stop recording, first.".into()); }
     let reel = make(&core)?;
     if let Some(reel) = &reel {
         remember_made();

@@ -15,10 +15,10 @@ use windows::Win32::Foundation::GlobalFree;
 use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
 use windows::Win32::System::Ole::{CF_HDROP, DROPEFFECT_COPY};
 use windows::Win32::UI::Shell::{BHID_DataObject, IShellItem, SHCreateItemFromParsingName, SHDoDragDrop, DROPFILES};
-use std::sync::atomic::{AtomicIsize, Ordering};
-use std::sync::{Mutex, Once};
+use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
+use std::sync::{Arc, Mutex, Once};
 use std::thread;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{COLORREF, HINSTANCE, LPARAM, LRESULT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     BeginPaint, BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, CreateFontW, CreateRoundRectRgn, CreateSolidBrush, DeleteDC,
@@ -39,6 +39,7 @@ use windows::Win32::Devices::FunctionDiscovery::PKEY_Device_FriendlyName;
 use windows::Win32::Media::Audio::{
     eCapture, eConsole, eRender, AudioSessionStateActive, IAudioSessionControl2, IAudioSessionManager2, IMMDeviceEnumerator,
     MMDeviceEnumerator, DEVICE_STATE_ACTIVE,
+    DEVICE_STATE, EDataFlow, ERole, IMMNotificationClient, IMMNotificationClient_Impl,
 };
 use windows::Win32::System::Com::{CoCreateInstance, CoInitializeEx, CoTaskMemFree, CLSCTX_ALL, COINIT_MULTITHREADED, STGM_READ};
 use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND, POINT, RECT};
@@ -471,33 +472,96 @@ pub fn audio_endpoints(capture: bool) -> Option<Vec<(String, String)>> {
     .flatten()
 }
 
-/// The output devices this process is playing sound through right now. Empty while it's silent or inactive.
-pub fn active_endpoints_of(pid: u32) -> Vec<ActiveEndpoint> {
-    unsafe fn look(pid: u32) -> windows::core::Result<Vec<ActiveEndpoint>> {
-        let devices: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
-        let default_id = take_pwstr(devices.GetDefaultAudioEndpoint(eRender, eConsole)?.GetId()?)?;
-        let all = devices.EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE)?;
-        let mut found = Vec::new();
-        for i in 0..all.GetCount()? {
-            let device = all.Item(i)?;
-            let manager: IAudioSessionManager2 = device.Activate(CLSCTX_ALL, None)?;
-            let sessions = manager.GetSessionEnumerator()?;
-            for k in 0..sessions.GetCount()? {
-                let session = sessions.GetSession(k)?;
-                let Ok(control) = session.cast::<IAudioSessionControl2>() else { continue };
-                if control.GetProcessId().ok() != Some(pid) || session.GetState()? != AudioSessionStateActive {
-                    continue;
-                }
-                let id = take_pwstr(device.GetId()?)?;
-                let store = device.OpenPropertyStore(STGM_READ)?;
-                let name = store.GetValue(&PKEY_Device_FriendlyName)?.to_string();
-                found.push(ActiveEndpoint { is_default: id == default_id, id, name });
-                break;
-            }
-        }
-        Ok(found)
+#[windows_core::implement(IMMNotificationClient)]
+struct EndpointChanges(Arc<AtomicBool>);
+
+impl IMMNotificationClient_Impl for EndpointChanges_Impl {
+    fn OnDeviceStateChanged(&self, _: &PCWSTR, _: DEVICE_STATE) -> windows::core::Result<()> { self.0.store(true, Ordering::Release); Ok(()) }
+    fn OnDeviceAdded(&self, _: &PCWSTR) -> windows::core::Result<()> { self.0.store(true, Ordering::Release); Ok(()) }
+    fn OnDeviceRemoved(&self, _: &PCWSTR) -> windows::core::Result<()> { self.0.store(true, Ordering::Release); Ok(()) }
+    fn OnDefaultDeviceChanged(&self, flow: EDataFlow, role: ERole, _: &PCWSTR) -> windows::core::Result<()> {
+        if flow == eRender && role == eConsole { self.0.store(true, Ordering::Release); }
+        Ok(())
     }
-    unsafe { look(pid) }.unwrap_or_default()
+    fn OnPropertyValueChanged(&self, _: &PCWSTR, key: &windows::Win32::Foundation::PROPERTYKEY) -> windows::core::Result<()> {
+        if *key == PKEY_Device_FriendlyName { self.0.store(true, Ordering::Release); }
+        Ok(())
+    }
+}
+
+/// Stays on the capture watcher's COM thread. Audio sessions still refresh every few seconds, so moving
+/// a game between mixer channels works even when Windows has no device change to report.
+pub(crate) struct AudioRouteWatcher {
+    devices: IMMDeviceEnumerator,
+    callback: Option<IMMNotificationClient>,
+    changed: Arc<AtomicBool>,
+    refreshed: Option<Instant>,
+    endpoints: Vec<(ActiveEndpoint, IAudioSessionManager2)>,
+}
+
+impl AudioRouteWatcher {
+    pub(crate) fn new() -> Option<Self> {
+        let devices: IMMDeviceEnumerator = unsafe { CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL) }.ok()?;
+        let changed = Arc::new(AtomicBool::new(true));
+        let callback: IMMNotificationClient = EndpointChanges(Arc::clone(&changed)).into();
+        let callback = unsafe { devices.RegisterEndpointNotificationCallback(&callback) }.is_ok().then_some(callback);
+        Some(Self { devices, callback, changed, refreshed: None, endpoints: Vec::new() })
+    }
+
+    pub(crate) fn devices_changed(&self) -> bool {
+        self.changed.load(Ordering::Acquire)
+    }
+
+    fn refresh(&mut self) -> windows::core::Result<()> {
+        unsafe {
+            let default_id = self.devices.GetDefaultAudioEndpoint(eRender, eConsole)
+                .and_then(|device| device.GetId()).and_then(|id| take_pwstr(id)).ok();
+            let all = self.devices.EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE)?;
+            let mut endpoints = Vec::new();
+            for index in 0..all.GetCount()? {
+                let Ok(device) = all.Item(index) else { continue };
+                let Ok(id) = device.GetId().and_then(|id| take_pwstr(id)) else { continue };
+                let Ok(manager) = device.Activate::<IAudioSessionManager2>(CLSCTX_ALL, None) else { continue };
+                let name = device.OpenPropertyStore(STGM_READ).and_then(|store| store.GetValue(&PKEY_Device_FriendlyName))
+                    .map(|value| value.to_string()).unwrap_or_default();
+                let endpoint = ActiveEndpoint { is_default: default_id.as_ref() == Some(&id), id, name };
+                endpoints.push((endpoint, manager));
+            }
+            self.endpoints = endpoints;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn active_for(&mut self, pid: u32) -> Vec<ActiveEndpoint> {
+        let changed = self.changed.swap(false, Ordering::AcqRel);
+        if changed || self.refreshed.is_none_or(|at| at.elapsed() >= Duration::from_secs(30)) {
+            self.refreshed = Some(Instant::now());
+            if self.refresh().is_err() { self.changed.store(true, Ordering::Release); }
+        }
+        self.endpoints.iter().filter_map(|(endpoint, manager)| unsafe {
+            let sessions = manager.GetSessionEnumerator().ok()?;
+            let count = sessions.GetCount().ok()?;
+            (0..count).any(|index| {
+                sessions.GetSession(index).is_ok_and(|session| {
+                    session.cast::<IAudioSessionControl2>().and_then(|control| control.GetProcessId()).ok() == Some(pid)
+                        && session.GetState().ok() == Some(AudioSessionStateActive)
+                })
+            }).then(|| endpoint.clone())
+        }).collect()
+    }
+}
+
+impl Drop for AudioRouteWatcher {
+    fn drop(&mut self) {
+        if let Some(callback) = &self.callback {
+            let _ = unsafe { self.devices.UnregisterEndpointNotificationCallback(callback) };
+        }
+    }
+}
+
+#[cfg(test)]
+pub fn active_endpoints_of(pid: u32) -> Vec<ActiveEndpoint> {
+    AudioRouteWatcher::new().map(|mut watcher| watcher.active_for(pid)).unwrap_or_default()
 }
 
 const RUN_KEY: PCWSTR = windows::core::w!(r"Software\Microsoft\Windows\CurrentVersion\Run");

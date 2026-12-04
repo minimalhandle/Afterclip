@@ -5,7 +5,9 @@ let recipeNames = '';
 let initialized = false;
 let archiveFolder;
 let previousArchive;
-const reports = [];
+let captureBaseline = null;
+let latestReport = null;
+let previousReport = null;
 // What the page last drew, so the once-a-second check only redraws when something changed, and the queue's
 // Retry buttons aren't rebuilt under the mouse.
 let shown = '';
@@ -32,6 +34,36 @@ function action(task) {
 function fileName(path) {
   return path.split(/[\\/]/).at(-1);
 }
+
+async function loadInterrupted() {
+  const files = await api.invoke('interrupted-recordings');
+  $('interrupted-recordings').replaceChildren(...files.map((file) => {
+    const row = document.createElement('div');
+    row.className = 'row wrap';
+    const label = document.createElement('span');
+    label.textContent = fileName(file);
+    const recover = document.createElement('button');
+    recover.className = 'small';
+    recover.textContent = 'Recover copy';
+    recover.onclick = action(async () => {
+      const saved = await api.invoke('recover-recording', file);
+      await loadInterrupted();
+      note(`Recovered ${fileName(saved)}.`);
+    });
+    const dismiss = document.createElement('button');
+    dismiss.className = 'small';
+    dismiss.textContent = 'Dismiss';
+    dismiss.onclick = action(async () => {
+      await api.invoke('dismiss-interrupted-recording', file);
+      await loadInterrupted();
+    });
+    row.append(label, recover, dismiss);
+    return row;
+  }));
+  if (!files.length) $('interrupted-recordings').textContent = 'No interrupted recordings found.';
+}
+
+$('find-interrupted').onclick = action(loadInterrupted);
 
 $('archive-folder').onclick = action(async () => {
   const folder = await api.invoke('choose-archive-folder');
@@ -61,10 +93,32 @@ $('archive-now').onclick = action(async () => {
 
 $('measure-capture').onclick = action(async () => {
   note('Measuring capture performance…');
-  reports.push(await api.invoke('capture-performance-report'));
-  if (reports.length > 2) reports.shift();
+  const measured = await api.invoke('capture-performance-report');
+  previousReport = latestReport;
+  latestReport = measured;
+  $('save-capture-baseline').disabled = false;
+  drawCaptureReports();
+  note('Capture performance report ready.');
+});
+
+$('save-capture-baseline').onclick = action(async () => {
+  captureBaseline = await api.invoke('save-capture-baseline');
+  drawCaptureReports();
+  note('Capture baseline saved.');
+});
+
+api.invoke('capture-baseline').then((baseline) => {
+  captureBaseline = baseline;
+  drawCaptureReports();
+}).catch((error) => note(error.message, true));
+
+function drawCaptureReports() {
+  const reports = [captureBaseline ? ['Baseline', captureBaseline] : ['Previous', previousReport],
+    ['Latest', latestReport]].filter(([, report]) => report);
+  if (!reports.length) return;
   const mib = (bytes) => `${(bytes / 1048576).toFixed(1)} MiB`;
   const rows = [
+    ['Build', (r) => `${r.version} · ${new Date(r.measuredAt).toLocaleString()}`],
     ['Capture', (r) => `${r.width}×${r.height} at ${r.fps} FPS · ${r.encoder ?? 'Encoder unavailable'}`],
     ['Buffer', (r) => `${r.bufferSeconds}s on ${r.diskBuffer ? 'disk' : 'RAM'}`],
     ['Recording', (r) => r.recording ? `${r.pauseable ? 'Pause enabled' : 'Shared encoder'}${r.separateWebcam ? ' · Separate webcam' : ''}` : 'Idle'],
@@ -75,23 +129,32 @@ $('measure-capture').onclick = action(async () => {
   ];
   const result = document.createElement('table');
   const header = result.createTHead().insertRow();
-  for (const heading of ['Metric', ...(reports.length === 2 ? ['Previous', 'Latest'] : ['Latest'])]) {
+  for (const heading of ['Metric', ...reports.map(([label]) => label)]) {
     const cell = document.createElement('th'); cell.textContent = heading; header.append(cell);
   }
   const body = result.createTBody();
   for (const [label, value] of rows) {
     const row = body.insertRow();
     row.insertCell().textContent = label;
-    for (const report of reports) row.insertCell().textContent = value(report);
+    for (const [, report] of reports) row.insertCell().textContent = value(report);
   }
   $('capture-reports').replaceChildren(result);
-  note('Capture performance report ready.');
-});
+}
 
 $('library-backup').onclick = action(async () => {
   note('Backing up the library…');
   const count = await api.invoke('backup-library');
   note(count === null ? 'Backup cancelled.' : `Backed up ${count} media files.`);
+});
+
+$('load-incidents').onclick = action(async () => {
+  const incidents = await api.invoke('capture-incidents');
+  $('capture-incidents').replaceChildren(...incidents.map(({ at, message }) => {
+    const item = document.createElement('li');
+    item.textContent = `${new Date(at).toLocaleString()} · ${message}`;
+    return item;
+  }));
+  if (!incidents.length) note('No capture interruptions have been logged.');
 });
 
 $('library-restore').onclick = action(async () => {

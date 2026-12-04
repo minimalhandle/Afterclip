@@ -52,6 +52,7 @@ pub fn backup_library(
     }) else {
         return Ok(None);
     };
+    let _slot = heavy_work::enter(true);
     let _storage = core.storage_lock.lock().unwrap();
     let root = media_root(&core);
     let media = list_media(&core);
@@ -201,6 +202,7 @@ pub fn restore_library(
     }) else {
         return Ok(None);
     };
+    let _slot = heavy_work::enter(true);
     let _storage = core.storage_lock.lock().unwrap();
     let restored = restore_archive(&core, &source)
         .map_err(|error| format!("Could not restore the library: {error}"))?;

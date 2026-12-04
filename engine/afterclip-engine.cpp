@@ -119,6 +119,7 @@ obs_encoder_t *g_video = nullptr;
 std::vector<obs_encoder_t *> g_audio; // Index 0 is the main mix. The rest are per-source tracks.
 obs_output_t *g_replay = nullptr, *g_record = nullptr;
 ReplayRange g_replayRange;
+bool g_capturePrivate = false;
 uint64_t g_directReplaySaves = 0;
 HANDLE g_recordStopped = nullptr;
 // The buffer on disk: a muxer sharing the buffer's encoders that writes short files one after another, so a long
@@ -193,14 +194,24 @@ void onRecordStop(void *, calldata_t *cd)
 	SetEvent(g_recordStopped);
 }
 
-void onReplaySaved(void *, calldata_t *)
+void registerReplayOutput()
 {
-	calldata_t cd;
-	calldata_init(&cd);
-	proc_handler_call(obs_output_get_proc_handler(g_replay), "get_last_replay", &cd);
-	const char *path = calldata_string(&cd, "path");
-	emitOutputEvent("saved", true, "path", path);
-	calldata_free(&cd);
+	obs_output_info info = {};
+	info.id = "afterclip_replay";
+	info.flags = OBS_OUTPUT_ENCODED | OBS_OUTPUT_AV | OBS_OUTPUT_MULTI_TRACK_AUDIO;
+	info.get_name = [](void *) -> const char * { return "Afterclip Replay"; };
+	info.create = [](obs_data_t *, obs_output_t *output) -> void * { return output; };
+	info.destroy = [](void *) {};
+	info.start = [](void *data) {
+		auto *output = static_cast<obs_output_t *>(data);
+		return obs_output_can_begin_data_capture(output, 0) && obs_output_initialize_encoders(output, 0) &&
+		       obs_output_begin_data_capture(output, 0);
+	};
+	info.stop = [](void *data, uint64_t) { obs_output_end_data_capture(static_cast<obs_output_t *>(data)); };
+	info.encoded_packet = [](void *, encoder_packet *packet) { ReplayRange::packetCallback(&g_replayRange, packet); };
+	info.encoded_video_codecs = "h264;hevc;av1";
+	info.encoded_audio_codecs = "aac";
+	obs_register_output(&info);
 }
 
 bool loadModules(const std::string &root)
@@ -325,6 +336,21 @@ bool aimDisplay(bool hasOrigin, int x, int y, std::string &error)
 	obs_source_update(g_display, s);
 	obs_data_release(s);
 	return true;
+}
+
+// Disconnect the whole scene, every independent audio source, and the second camera view.
+void setCapturePrivacy(bool enabled)
+{
+	if (enabled)
+		g_replayRange.freeze(true);
+	obs_set_output_source(0, enabled ? nullptr : obs_scene_get_source(g_scene));
+	for (size_t i = 0; i < g_audioSources.size(); ++i)
+		obs_set_output_source((uint32_t)i + 1, enabled ? nullptr : g_audioSources[i]);
+	if (g_webcamView && g_record && obs_output_active(g_record))
+		obs_view_set_source(g_webcamView, 0, enabled ? nullptr : obs_scene_get_source(g_webcamScene));
+	if (!enabled)
+		g_replayRange.freeze(false);
+	g_capturePrivate = enabled;
 }
 
 void updateRegion(void *, float)
@@ -891,7 +917,8 @@ bool tuneCaptureCard(obs_data_t *settings, uint32_t width, uint32_t height, uint
 // "NO SIGNAL" screen while the console is off. A small copy of the card's picture is judged a few times a second.
 // It's big enough to catch white text, for the HDR check below.
 const uint32_t PROBE_WIDTH = 160, PROBE_HEIGHT = 90;
-const int PROBE_EVERY_FRAMES = 15;
+const uint64_t PROBE_FAST_NS = 250000000ULL;
+const uint64_t PROBE_STEADY_NS = 1000000000ULL;
 // Plain: this share of the picture within this much brightness of its middle value. The NO SIGNAL text and logo
 // cover about 2% of it.
 const double PLAIN_SHARE = 0.9;
@@ -901,15 +928,16 @@ const double STILL_CHANGE = 2.0;
 gs_texrender_t *g_probeRender = nullptr;
 gs_stagesurf_t *g_probeStage = nullptr;
 bool g_probeStaged = false;
-int g_probeCountdown = 0;
+uint64_t g_lastProbeNs = 0;
 std::vector<uint8_t> g_probeLast; // Only touched on the graphics thread.
 std::atomic<bool> g_cardBlank{false}, g_cardProbed{false};
 // HDR read as SDR never gets near white: SDR white sits at about 58% in PQ, and full white would be 10,000 nits.
 // An SDR picture almost always has some white, such as a HUD or menu, so a moving picture that never has any
 // suggests the console sends HDR. These count only copies that move, and start again when the card reopens.
-std::atomic<int> g_cardBrightest{0}, g_cardMovingProbes{0};
+std::atomic<int> g_cardBrightest{0};
+std::atomic<uint64_t> g_cardMovingNs{0};
 
-void judgeProbe(const uint8_t *data, uint32_t linesize)
+void judgeProbe(const uint8_t *data, uint32_t linesize, uint64_t interval)
 {
 	const size_t count = (size_t)PROBE_WIDTH * PROBE_HEIGHT;
 	std::vector<uint8_t> luma(count);
@@ -944,7 +972,7 @@ void judgeProbe(const uint8_t *data, uint32_t linesize)
 			brightest--;
 		if (brightest > g_cardBrightest)
 			g_cardBrightest = brightest;
-		g_cardMovingProbes++;
+		g_cardMovingNs.fetch_add(interval, std::memory_order_relaxed);
 	}
 	g_probeLast.swap(luma);
 	g_cardBlank = plain && still;
@@ -982,9 +1010,15 @@ void stageCard(gs_texrender_t *render, gs_stagesurf_t *stage, uint32_t width, ui
 /** Runs on the graphics thread after each frame. Reads the copies staged last time, so the GPU never waits. */
 void probeCard(void *)
 {
-	if (!g_captureCard || --g_probeCountdown > 0)
+	if (!g_captureCard)
 		return;
-	g_probeCountdown = PROBE_EVERY_FRAMES;
+	const uint64_t now = os_gettime_ns();
+	const bool preview = now < g_previewWantedUntil;
+	const bool seekingPicture = !g_cardProbed || g_cardBlank;
+	const uint64_t elapsed = now - g_lastProbeNs;
+	if (elapsed < (seekingPicture || preview ? PROBE_FAST_NS : PROBE_STEADY_NS))
+		return;
+	g_lastProbeNs = now;
 	const uint32_t cx = obs_source_get_width(g_captureCard), cy = obs_source_get_height(g_captureCard);
 	if (!cx || !cy)
 		return;
@@ -996,7 +1030,7 @@ void probeCard(void *)
 		uint8_t *data = nullptr;
 		uint32_t linesize = 0;
 		if (gs_stagesurface_map(g_probeStage, &data, &linesize)) {
-			judgeProbe(data, linesize);
+			judgeProbe(data, linesize, (std::min)(elapsed, PROBE_STEADY_NS));
 			gs_stagesurface_unmap(g_probeStage);
 		}
 		g_probeStaged = false;
@@ -1016,7 +1050,7 @@ void probeCard(void *)
 		}
 		g_previewStaged = false;
 	}
-	if (os_gettime_ns() < g_previewWantedUntil) {
+	if (preview) {
 		if (!g_previewRender) {
 			g_previewRender = gs_texrender_create(GS_RGBA, GS_ZS_NONE);
 			g_previewStage = gs_stagesurface_create(PREVIEW_WIDTH, PREVIEW_HEIGHT, GS_RGBA);
@@ -1077,7 +1111,7 @@ bool addCaptureCard(obs_data_t *card, uint32_t width, uint32_t height, uint32_t 
 	obs_data_set_int(s, "audio_output_mode", 0); // Into the recording, not out of the speakers.
 	g_cardHdr = obs_data_get_bool(card, "hdr");
 	g_cardBrightest = 0;
-	g_cardMovingProbes = 0;
+	g_cardMovingNs = 0;
 	g_cardTenBitFailed = false;
 	g_cardTenBit = tuneCaptureCard(s, width, height, fps, g_cardHdr, g_cardHdr);
 	g_cardOpenedAt = os_gettime_ns();
@@ -1139,7 +1173,7 @@ bool reopenCard(const char *why, std::string &error)
 	obs_data_set_bool(s, "active", true);
 	g_cardTenBit = tuneCaptureCard(s, ovi.base_width, ovi.base_height, ovi.fps_num, g_cardHdr, g_cardHdr && !g_cardTenBitFailed);
 	g_cardBrightest = 0;
-	g_cardMovingProbes = 0;
+	g_cardMovingNs = 0;
 	g_cardProbed = false;
 	g_cardOpenedAt = os_gettime_ns();
 	obs_source_update(g_captureCard, s);
@@ -1160,7 +1194,7 @@ bool cmdReopenCard(std::string &error)
  */
 void checkTenBit()
 {
-	if (!g_cardTenBit || !g_cardProbed || !g_cardBlank || g_cardMovingProbes > 0 ||
+	if (!g_cardTenBit || !g_cardProbed || !g_cardBlank || g_cardMovingNs > 0 ||
 	    os_gettime_ns() - g_cardOpenedAt < TEN_BIT_GRACE_NS)
 		return;
 	g_cardTenBitFailed = true;
@@ -1359,28 +1393,19 @@ bool cmdStart(obs_data_t *c, obs_data_t *reply, std::string &error)
 	}
 	obs_data_array_release(trackNames);
 	obs_data_set_int(reply, "audioTracks", tracks);
+	setCapturePrivacy(obs_data_get_bool(c, "privacyPaused"));
 
-	obs_data_t *rs = obs_data_create();
-	obs_data_set_string(rs, "directory", obs_data_get_string(c, "stagingDir"));
-	obs_data_set_string(rs, "format", "Replay %CCYY-%MM-%DD %hh-%mm-%ss");
-	obs_data_set_string(rs, "extension", "mp4");
-	obs_data_set_bool(rs, "allow_spaces", true);
-	obs_data_set_int(rs, "max_time_sec", obs_data_get_int(c, "bufferSeconds"));
-	obs_data_set_int(rs, "max_size_mb", obs_data_get_int(c, "bufferMaxMb"));
-	g_replay = obs_output_create("replay_buffer", "Replay Buffer", rs, nullptr);
-	obs_data_release(rs);
+	g_replay = obs_output_create("afterclip_replay", "Replay Buffer", nullptr, nullptr);
 	if (!g_replay) {
 		error = "Could not create the replay buffer";
 		return false;
 	}
 	g_replayRange.configure(obs_data_get_int(c, "bufferSeconds"), obs_data_get_int(c, "bufferMaxMb"));
-	obs_output_add_packet_callback(g_replay, ReplayRange::packetCallback, &g_replayRange);
 	for (size_t i = 0; i < g_audio.size(); i++)
 		obs_output_set_audio_encoder(g_replay, g_audio[i], i);
 	signal_handler_t *sh = obs_output_get_signal_handler(g_replay);
 	signal_handler_connect(sh, "start", onReplayStart, nullptr);
 	signal_handler_connect(sh, "stop", onReplayStop, nullptr);
-	signal_handler_connect(sh, "saved", onReplaySaved, nullptr);
 
 	const char *encoder = startReplayWithEncoder(obs_data_get_string(c, "encoder"), obs_data_get_string(c, "codec"), bitrate, obs_data_get_string(c, "preset"), obs_data_get_bool(c, "multipass"));
 	if (!encoder) {
@@ -1469,6 +1494,10 @@ bool attachRecordingEncoders(bool independent)
 
 bool cmdRecordStart(obs_data_t *c, std::string &error)
 {
+	if (g_capturePrivate) {
+		error = "Resume privacy pause before starting a recording";
+		return false;
+	}
 	if (g_record && (obs_output_active(g_record) || WaitForSingleObject(g_recordStopped, 0) != WAIT_OBJECT_0)) {
 		error = "The previous recording is still stopping";
 		return false;
@@ -1568,8 +1597,6 @@ void shutdownAll()
 	obs_output_release(g_record);
 	clearWebcamView();
 	obs_output_release(g_disk);
-	if (g_replay)
-		obs_output_remove_packet_callback(g_replay, ReplayRange::packetCallback, &g_replayRange);
 	obs_output_release(g_replay);
 	g_replayRange.clear();
 	obs_encoder_release(g_video);
@@ -1733,11 +1760,6 @@ bool cmdReplayWindow(obs_data_t *c, std::string &error)
 		error = "The buffer did not stop in time";
 		return false;
 	}
-	obs_data_t *s = obs_output_get_settings(g_replay);
-	obs_data_set_int(s, "max_time_sec", obs_data_get_int(c, "bufferSeconds"));
-	obs_data_set_int(s, "max_size_mb", obs_data_get_int(c, "bufferMaxMb"));
-	obs_output_update(g_replay, s);
-	obs_data_release(s);
 	g_replayRange.configure(obs_data_get_int(c, "bufferSeconds"), obs_data_get_int(c, "bufferMaxMb"));
 	if (!obs_output_start(g_replay)) {
 		g_quietReplayStart = false;
@@ -1773,7 +1795,7 @@ bool cmdBufferPaused(obs_data_t *c, std::string &error)
 		blog(LOG_INFO, "Buffer started again");
 		return true;
 	}
-	if (g_record && obs_output_active(g_record)) {
+	if (g_record && obs_output_active(g_record) && !obs_data_get_bool(c, "recordingOnly")) {
 		error = "Recording";
 		return false;
 	}
@@ -1835,8 +1857,7 @@ bool handle(const std::string &line)
 		// How long the picture has moved, and the brightest it got meanwhile, out of 255, for the HDR check.
 		obs_video_info ovi = {};
 		if (obs_get_video_info(&ovi) && ovi.fps_num) {
-			const double probeSeconds = PROBE_EVERY_FRAMES * (double)ovi.fps_den / ovi.fps_num;
-			obs_data_set_double(reply, "movingSeconds", g_cardMovingProbes * probeSeconds);
+			obs_data_set_double(reply, "movingSeconds", g_cardMovingNs.load() / 1e9);
 			obs_data_set_int(reply, "brightest", g_cardBrightest);
 		}
 	} else if (cmd == "cardPreview") {
@@ -1871,14 +1892,6 @@ bool handle(const std::string &line)
 			++g_directReplaySaves;
 		if (!ok && error.empty())
 			error = "Replay buffer is not running";
-	} else if (cmd == "save") {
-		calldata_t cd;
-		calldata_init(&cd);
-		ok = g_replay && obs_output_active(g_replay) &&
-		     proc_handler_call(obs_output_get_proc_handler(g_replay), "save", &cd);
-		calldata_free(&cd);
-		if (!ok)
-			error = "Replay buffer is not running";
 	} else if (cmd == "screenshot") {
 		ok = cmdScreenshot(c, reply, error);
 	} else if (cmd == "diskStart") {
@@ -1897,6 +1910,12 @@ bool handle(const std::string &line)
 			obs_output_stop(g_disk);
 	} else if (cmd == "replayWindow") {
 		ok = cmdReplayWindow(c, error);
+	} else if (cmd == "capturePrivacy") {
+		ok = g_scene != nullptr;
+		if (ok)
+			setCapturePrivacy(obs_data_get_bool(c, "paused"));
+		else
+			error = "Capture is not running";
 	} else if (cmd == "recordStart") {
 		ok = cmdRecordStart(c, error);
 	} else if (cmd == "recordStop") {
@@ -2075,6 +2094,7 @@ int main()
 		return 1;
 	}
 	obs_add_data_path((root + "/data/").c_str());
+	registerReplayOutput();
 
 	std::thread(readCommands).detach();
 

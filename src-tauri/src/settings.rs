@@ -32,6 +32,17 @@ pub struct AudioSource {
     pub volume: f64,
 }
 
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AudioPreset {
+    pub name: String,
+    pub sources: Vec<AudioSource>,
+    pub game_audio: bool,
+    pub game_audio_own_track: bool,
+    pub game_audio_volume: f64,
+    pub push_to_talk: bool,
+}
+
 fn full_volume() -> f64 {
     1.0
 }
@@ -123,10 +134,16 @@ pub struct ManualTarget {
 #[serde(rename_all = "camelCase")]
 pub struct Settings {
     pub buffer_seconds: i64,
+    #[serde(default)]
+    pub replay_ram_mb: i64,
+    #[serde(default)]
+    pub recording_only: bool,
     pub presets: Vec<ClipPreset>,
     pub record_hotkey: String,
     #[serde(default)]
     pub replay_hotkey: String,
+    #[serde(default)]
+    pub privacy_hotkey: String,
     #[serde(default)]
     pub manual_target: Option<ManualTarget>,
     #[serde(default)]
@@ -158,6 +175,8 @@ pub struct Settings {
     /// Only read when upgrading from a version before audio_sources existed.
     pub capture_mic: bool,
     pub audio_sources: Vec<AudioSource>,
+    #[serde(default)]
+    pub audio_presets: Vec<AudioPreset>,
     /// Records the detected game's own audio, wherever it's routed.
     pub game_audio: bool,
     pub game_audio_own_track: bool,
@@ -323,6 +342,8 @@ impl Settings {
         let preset = |seconds, hotkey: &str| ClipPreset { seconds, hotkey: hotkey.into() };
         Settings {
             buffer_seconds: 120,
+            replay_ram_mb: 0,
+            recording_only: false,
             // Alt+Shift avoids common overlay defaults such as NVIDIA's Alt+F9/F10.
             presets: vec![
                 preset(15, "Alt+Shift+1"),
@@ -332,6 +353,7 @@ impl Settings {
             ],
             record_hotkey: "Alt+Shift+R".into(),
             replay_hotkey: String::new(),
+            privacy_hotkey: String::new(),
             manual_target: None,
             pauseable_recording: false,
             isolated_webcam: false,
@@ -358,6 +380,7 @@ impl Settings {
                 AudioSource { kind: "output".into(), device: "default".into(), label: "Desktop audio".into(), mix: true, own_track: false, mute_with_key: None, volume: 1.0 },
                 AudioSource { kind: "input".into(), device: "default".into(), label: "Microphone".into(), mix: true, own_track: false, mute_with_key: None, volume: 1.0 },
             ],
+            audio_presets: Vec::new(),
             game_audio: true,
             game_audio_own_track: false,
             mic_muted: false,
@@ -658,6 +681,14 @@ impl Settings {
                 && preset_names.insert(preset.name.to_lowercase())
         });
         self.capture_presets.truncate(24);
+        let mut audio_names = std::collections::HashSet::new();
+        self.audio_presets.retain_mut(|preset| {
+            preset.name = preset.name.chars().filter(|c| !c.is_control()).take(48).collect::<String>().trim().into();
+            preset.game_audio_volume = preset.game_audio_volume.clamp(0.0, 2.0);
+            for source in &mut preset.sources { source.volume = source.volume.clamp(0.0, 2.0); }
+            !preset.name.is_empty() && audio_names.insert(preset.name.to_lowercase())
+        });
+        self.audio_presets.truncate(24);
         self.low_space_warn_gb = self.low_space_warn_gb.max(0.0);
         if !["top-right", "top-left", "bottom-right", "bottom-left"].contains(&self.toast_corner.as_str()) {
             self.toast_corner = "top-right".into();
@@ -678,6 +709,7 @@ impl Settings {
             self.remote_port = crate::api::REMOTE_PORT as i64;
         }
         self.buffer_seconds = self.buffer_seconds.clamp(MIN_BUFFER_SECONDS, MAX_BUFFER_SECONDS);
+        self.replay_ram_mb = if self.replay_ram_mb <= 0 { 0 } else { self.replay_ram_mb.clamp(32, 32768) };
         self.fps = self.fps.clamp(10, 240);
         self.bitrate_kbps = self.bitrate_kbps.clamp(1000, 200_000);
         self.width = self.width.max(320);
@@ -733,6 +765,7 @@ impl Settings {
     /// Settings the engine only reads at start, so changing one restarts it and empties the buffer.
     pub fn needs_engine_restart(&self, other: &Settings) -> bool {
         self.buffer_seconds != other.buffer_seconds
+            || self.replay_ram_mb != other.replay_ram_mb
             || self.output_dir != other.output_dir
             || self.encoder != other.encoder
             || self.codec != other.codec

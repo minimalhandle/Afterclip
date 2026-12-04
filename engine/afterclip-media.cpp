@@ -151,6 +151,89 @@ static int cmdDuration(const std::string &path)
 	return 0;
 }
 
+static bool indexedIdr(AVFormatContext *in, const AVStream *video, const AVIndexEntry *entry)
+{
+	const AVCodecParameters *codec = video->codecpar;
+	if (!entry || !in->pb || codec->extradata_size < 5 || codec->extradata[0] != 1 ||
+	    entry->pos < 0 || avio_seek(in->pb, entry->pos, SEEK_SET) < 0)
+		return false;
+	const int lengthBytes = (codec->extradata[4] & 3) + 1;
+	uint64_t left = entry->size;
+	while (left > (uint64_t)lengthBytes) {
+		uint64_t length = 0;
+		for (int i = 0; i < lengthBytes; ++i)
+			length = (length << 8) | (uint8_t)avio_r8(in->pb);
+		left -= lengthBytes;
+		if (length == 0 || length > left || avio_feof(in->pb))
+			break;
+		if ((avio_r8(in->pb) & 31) == 5)
+			return true;
+		if (avio_skip(in->pb, length - 1) < 0)
+			break;
+		left -= length;
+	}
+	return false;
+}
+
+// This path needs a reliable video index and closed, presentation-order GOPs. Other files use full precise export.
+static int cmdSmartBounds(const std::string &path, double start, double end)
+{
+	AVFormatContext *in = openInput(path);
+	if (!in)
+		return 1;
+	AVStream *video = nullptr;
+	for (unsigned i = 0; i < in->nb_streams; ++i) {
+		AVStream *stream = in->streams[i];
+		if (stream->codecpar->codec_type != AVMEDIA_TYPE_VIDEO)
+			continue;
+		if (video) {
+			avformat_close_input(&in);
+			return 1;
+		}
+		video = stream;
+	}
+	if (!video || !strstr(in->iformat->name, "mov") || video->codecpar->codec_id != AV_CODEC_ID_H264 ||
+	    video->codecpar->format != AV_PIX_FMT_YUV420P || video->codecpar->video_delay != 0 ||
+	    video->start_time != 0 || in->start_time != 0 || video->codecpar->field_order > AV_FIELD_PROGRESSIVE) {
+		avformat_close_input(&in);
+		return 1;
+	}
+	const double fps = av_q2d(video->avg_frame_rate);
+	double beginGop = -1, endGop = -1;
+	const AVIndexEntry *beginKey = nullptr, *endKey = nullptr;
+	int64_t lastTimestamp = AV_NOPTS_VALUE;
+	const int entries = avformat_index_get_entries_count(video);
+	for (int i = 0; fps > 0 && i < entries; ++i) {
+		const AVIndexEntry *entry = avformat_index_get_entry(video, i);
+		if (!entry)
+			break;
+		const double timestamp = entry->timestamp * av_q2d(video->time_base);
+		if (lastTimestamp != AV_NOPTS_VALUE &&
+		    fabs((entry->timestamp - lastTimestamp) * av_q2d(video->time_base) * fps - 1.0) > 0.05) {
+			beginGop = -1;
+			break;
+		}
+		lastTimestamp = entry->timestamp;
+		if (timestamp >= end)
+			break;
+		if ((entry->flags & AVINDEX_KEYFRAME) && timestamp > start + 0.5 / fps) {
+			if (beginGop < 0) {
+				beginGop = timestamp;
+				beginKey = entry;
+			}
+			endGop = timestamp;
+			endKey = entry;
+		}
+	}
+	const bool safe = beginGop >= 0 && endGop - beginGop >= (std::max)(3.0, (end - start) * 0.75) &&
+		indexedIdr(in, video, beginKey) && indexedIdr(in, video, endKey);
+	avformat_close_input(&in);
+	if (!safe)
+		return 1;
+	printf("%.9f %.9f %.9f\n", beginGop, endGop, fps);
+	return 0;
+}
+
 static int cmdChapters(const std::string &path)
 {
 	AVFormatContext *in = openInput(path);
@@ -2343,6 +2426,8 @@ int main()
 		const std::string in = toUtf8(argv[2]);
 		if (cmd == L"duration")
 			return cmdDuration(in);
+		if (cmd == L"smart-bounds" && argc == 5)
+			return cmdSmartBounds(in, _wtof(argv[3]), _wtof(argv[4]));
 		if (cmd == L"chapters")
 			return cmdChapters(in);
 		if (cmd == L"wave" && argc >= 4)

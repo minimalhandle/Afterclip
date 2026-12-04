@@ -53,8 +53,13 @@ pub struct MediaPage {
 
 impl Media {
     pub(crate) fn game_name(&self) -> &str {
-        if let Some(game) = &self.game { return game; }
-        let stem = self.name.rsplit_once('.').map_or(self.name.as_str(), |(stem, _)| stem);
+        game_name(&self.name, self.game.as_deref())
+    }
+}
+
+fn game_name<'a>(name: &'a str, game: Option<&'a str>) -> &'a str {
+        if let Some(game) = game { return game; }
+        let stem = name.rsplit_once('.').map_or(name, |(stem, _)| stem);
         for (index, _) in stem.match_indices('_') {
             let tail = &stem.as_bytes()[index + 1..];
             let format = b"0000-00-00_00-00";
@@ -70,17 +75,45 @@ impl Media {
             }
         }
         stem
+}
+
+struct MediaView<'a> {
+    path: &'a Path,
+    name: &'a str,
+    size: u64,
+    mtime: f64,
+    kind: &'static str,
+    favourite: bool,
+    archived: bool,
+    available: bool,
+    game: Option<&'a str>,
+    tags: &'a [String],
+}
+
+impl<'a> MediaView<'a> {
+    fn new(entry: &'a catalogue::FileEntry, library: &'a LibraryData, archived: bool, available: bool) -> Self {
+        Self {
+            path: &entry.path, name: &entry.name, size: entry.size, mtime: entry.modified, kind: entry.kind,
+            favourite: library.favourites.contains(&entry.name), archived, available,
+            game: library.games.get(&entry.name).map(String::as_str),
+            tags: library.tags.get(&entry.name).map(Vec::as_slice).unwrap_or_default(),
+        }
+    }
+
+    fn materialize(&self) -> Media {
+        Media {
+            file: self.path.to_string_lossy().into_owned(), name: self.name.to_owned(), size: self.size,
+            mtime: self.mtime, kind: self.kind, favourite: self.favourite, archived: self.archived, available: self.available,
+            game: self.game.map(str::to_owned), tags: self.tags.to_vec(),
+        }
     }
 }
 
-fn query_media(mut media: Vec<Media>, query: MediaQuery) -> MediaPage {
-    query_media_with_text(&mut media, query, &Default::default())
-}
-
-fn query_media_with_text(media: &mut Vec<Media>, query: MediaQuery, text: &std::collections::HashSet<String>) -> MediaPage {
+fn query_media(mut media: Vec<MediaView<'_>>, query: MediaQuery, text: &std::collections::HashSet<String>) -> MediaPage {
     let missing_selection = if query.selected.is_empty() { Vec::new() } else {
-        let files: std::collections::HashSet<_> = media.iter().map(|item| item.file.as_str()).collect();
-        query.selected.into_iter().filter(|file| !files.contains(file.as_str())).collect()
+        let mut missing: std::collections::HashSet<_> = query.selected.iter().map(String::as_str).collect();
+        for item in &media { missing.remove(item.path.to_string_lossy().as_ref()); }
+        query.selected.iter().filter(|file| missing.contains(file.as_str())).cloned().collect()
     };
     media.retain(|item| match query.kind.as_str() {
         "video" => item.kind != "screenshot",
@@ -90,22 +123,22 @@ fn query_media_with_text(media: &mut Vec<Media>, query: MediaQuery, text: &std::
     let kind_total = media.len();
     let (games, tags) = if query.facets {
         use std::collections::BTreeSet;
-        let games: BTreeSet<_> = media.iter().map(|item| item.game_name().to_owned()).collect();
-        let tags: BTreeSet<_> = media.iter().flat_map(|item| item.tags.iter().cloned()).collect();
-        (games.into_iter().collect(), tags.into_iter().collect())
+        let games: BTreeSet<_> = media.iter().map(|item| game_name(item.name, item.game)).collect();
+        let tags: BTreeSet<_> = media.iter().flat_map(|item| item.tags.iter()).collect();
+        (games.into_iter().map(str::to_owned).collect(), tags.into_iter().cloned().collect())
     } else { (Vec::new(), Vec::new()) };
     let search = query.search.trim().to_lowercase();
     media.retain(|item| {
-        let game = item.game_name();
+        let game = game_name(item.name, item.game);
         (!query.favourites || item.favourite)
             && (query.game.is_empty() || game == query.game)
             && (query.tag.is_empty() || item.tags.contains(&query.tag))
             && query.session.is_none_or(|[start, end]| (start..=end).contains(&item.mtime))
-            && (search.is_empty() || text.contains(&item.file) || format!("{} {} {}", item.name, game,
+            && (search.is_empty() || text.contains(item.path.to_string_lossy().as_ref()) || format!("{} {} {}", item.name, game,
                 item.tags.iter().map(|tag| format!("#{tag}")).collect::<Vec<_>>().join(" "))
                 .to_lowercase().contains(&search))
     });
-    media.sort_by(|a, b| {
+    let compare = |a: &MediaView<'_>, b: &MediaView<'_>| {
         let order = if query.newest_reel { b.mtime.total_cmp(&a.mtime) } else {
             match query.sort.as_str() {
                 "oldest" => a.mtime.total_cmp(&b.mtime),
@@ -114,28 +147,50 @@ fn query_media_with_text(media: &mut Vec<Media>, query: MediaQuery, text: &std::
                 _ => b.mtime.total_cmp(&a.mtime),
             }
         };
-        order.then_with(|| a.file.cmp(&b.file))
-    });
+        order.then_with(|| a.path.to_string_lossy().cmp(&b.path.to_string_lossy()))
+    };
     let total = media.len();
     let limit = if query.limit == 0 { 40 } else { query.limit.min(100) };
     let offset = query.offset.min(total.saturating_sub(1) / limit * limit);
-    let mut items: Vec<_> = std::mem::take(media).into_iter().skip(offset).take(limit).collect();
+    if offset > 0 { media.select_nth_unstable_by(offset, compare); }
+    let page = &mut media[offset..];
+    if page.len() > limit { page.select_nth_unstable_by(limit, compare); }
+    let count = page.len().min(limit);
+    let page = &mut page[..count];
+    page.sort_unstable_by(compare);
+    let mut items: Vec<_> = page.iter().map(MediaView::materialize).collect();
     if query.newest_reel { items.reverse(); }
     MediaPage { items, total, kind_total, offset, games, tags, missing_selection }
 }
 
 #[tauri::command(async)]
 pub fn media_page(core: tauri::State<Shared>, payload: MediaQuery) -> MediaPage {
-    let mut media = list_media(&core);
+    let active = core.engine.active_recording();
+    let archived = core.archive.entries();
+    let mut catalogue = core.catalogue.lock().unwrap();
+    let library = core.library.lock().unwrap();
+    let media: Vec<_> = catalogue.entries(&core.engine).filter(|entry| active.as_deref() != Some(&entry.path))
+        .map(|entry| MediaView::new(entry, &library, false, true))
+        .chain(archived.iter().map(|(entry, available)| MediaView::new(entry, &library, true, *available))).collect();
     let search = payload.search.trim().to_lowercase();
-    if payload.kind != "screenshot" || search.is_empty() { return query_media(media, payload); }
-    let text = screenshot_ocr::matches(&media, &search);
-    query_media_with_text(&mut media, payload, &text)
+    let text = if payload.kind == "screenshot" && !search.is_empty() {
+        screenshot_ocr::matches(media.iter().filter(|item| item.kind == "screenshot").map(|item| (item.path, item.size, item.mtime)), &search)
+    } else { Default::default() };
+    query_media(media, payload, &text)
 }
 
 #[cfg(test)]
 mod query_tests {
     use super::*;
+
+    fn query(media: Vec<Media>, settings: MediaQuery) -> MediaPage {
+        let views = media.iter().map(|item| MediaView {
+            path: Path::new(&item.file), name: &item.name, size: item.size, mtime: item.mtime, kind: item.kind,
+            favourite: item.favourite, archived: item.archived, available: item.available,
+            game: item.game.as_deref(), tags: &item.tags,
+        }).collect();
+        query_media(views, settings, &Default::default())
+    }
 
     fn clip(index: usize) -> Media {
         let game = if index == 0 { "Older_Game" } else { "Clip" };
@@ -150,7 +205,7 @@ mod query_tests {
     #[test]
     fn searches_and_filters_before_paging_the_entire_library() {
         let original = (0..2060).map(clip).collect();
-        let page = query_media(original, MediaQuery {
+        let page = query(original, MediaQuery {
             kind: "clip".into(), search: "#first".into(), game: "Older_Game".into(),
             favourites: true, session: Some([0.0, 1.0]), facets: true, limit: 40,
             ..Default::default()
@@ -164,15 +219,30 @@ mod query_tests {
 
     #[test]
     fn pages_and_reel_order_are_stable() {
-        let page = query_media((0..81).map(clip).collect(), MediaQuery {
+        let page = query((0..81).map(clip).collect(), MediaQuery {
             offset: 120, limit: 40, sort: "oldest".into(), ..Default::default()
         });
         assert_eq!(page.offset, 80);
         assert_eq!(page.items[0].mtime, 80.0);
-        let reel = query_media((0..81).map(clip).collect(), MediaQuery {
+        let reel = query((0..81).map(clip).collect(), MediaQuery {
             limit: 3, newest_reel: true, ..Default::default()
         });
         assert_eq!(reel.items.iter().map(|item| item.mtime).collect::<Vec<_>>(), [78.0, 79.0, 80.0]);
+    }
+
+    #[test]
+    fn page_boundaries_preserve_tie_order_and_selection_across_kinds() {
+        let mut original: Vec<_> = (0..100).rev().map(clip).collect();
+        original.iter_mut().for_each(|item| item.mtime = 1.0);
+        original[0].kind = "screenshot";
+        let selected = original[0].file.clone();
+        let mut expected: Vec<_> = original.iter().filter(|item| item.kind == "clip").map(|item| item.file.clone()).collect();
+        expected.sort();
+        let page = query(original, MediaQuery {
+            kind: "clip".into(), offset: 40, limit: 20, selected: vec![selected, "missing.mp4".into()], ..Default::default()
+        });
+        assert_eq!(page.items.iter().map(|item| &item.file).collect::<Vec<_>>(), expected[40..60].iter().collect::<Vec<_>>());
+        assert_eq!(page.missing_selection, ["missing.mp4"]);
     }
 }
 
@@ -226,7 +296,11 @@ pub(crate) fn list_media_with(core: &Core, include_archive: bool) -> Vec<Media> 
 
 /// The newest saved clip. Recordings aren't clips, so they don't count.
 pub(crate) fn last_clip(core: &Shared) -> Result<String, String> {
-    list_media_with(core, false).into_iter().find(|m| m.kind == "clip").map(|m| m.file).ok_or_else(|| "No clips yet".to_string())
+    core.catalogue.lock().unwrap().entries(&core.engine)
+        .filter(|entry| entry.kind == "clip")
+        .min_by(|a, b| b.modified.total_cmp(&a.modified))
+        .map(|entry| entry.path.to_string_lossy().into_owned())
+        .ok_or_else(|| "No clips yet".to_string())
 }
 
 /// Applies the chosen age and size limits. Runs after saves, and regularly for recordings and for clips getting older.
@@ -546,6 +620,7 @@ pub fn thumbnail(core: tauri::State<Shared>, payload: String) -> Option<Value> {
             return ready(duration);
         }
     }
+    let _slot = heavy_work::enter(false);
     let _few_at_a_time = core.thumbnails.enter(&image, previews_at_once(&core));
     if !image.exists() {
         fs::create_dir_all(core.engine.thumbs_dir()).ok()?;
@@ -607,6 +682,7 @@ pub fn clip_loudness(core: tauri::State<Shared>, payload: String) -> Result<Valu
         return Ok(found);
     }
     // Shares the scrub strips' gate: both are previews made in the background.
+    let _slot = heavy_work::enter(false);
     let _few_at_a_time = core.strips.enter(&cached, previews_at_once(&core));
     if let Some(found) = fs::read_to_string(&cached).ok().and_then(|t| serde_json::from_str::<Value>(&t).ok()) {
         return Ok(found);
@@ -687,6 +763,7 @@ pub fn preview_strip(core: tauri::State<Shared>, payload: String) -> Option<Valu
     let image = core.engine.thumbs_dir().join(format!("{name}-{mtime}-strip.jpg"));
     // One already made doesn't wait behind one being made for another clip.
     if !image.exists() {
+        let _slot = heavy_work::enter(false);
         let _few_at_a_time = core.strips.enter(&image, previews_at_once(&core));
         if !image.exists() {
             fs::create_dir_all(core.engine.thumbs_dir()).ok()?;

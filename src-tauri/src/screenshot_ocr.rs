@@ -46,15 +46,13 @@ fn current(entry: Option<&Entry>, item: &media::Media) -> bool {
     entry.is_some_and(|entry| entry.size == item.size && entry.modified == item.mtime)
 }
 
-pub(crate) fn matches(media: &[media::Media], search: &str) -> HashSet<String> {
+pub(crate) fn matches<'a>(media: impl Iterator<Item = (&'a Path, u64, f64)>, search: &str) -> HashSet<String> {
     let mut slot = INDEX.lock().unwrap();
     let index = slot.get_or_insert_with(load);
-    media
-        .iter()
-        .filter(|item| item.kind == "screenshot")
-        .filter_map(|item| {
-            let entry = index.get(&item.file)?;
-            (current(Some(entry), item) && entry.text.contains(search)).then(|| item.file.clone())
+    media.filter_map(|(path, size, mtime)| {
+            let path = path.to_string_lossy();
+            let entry = index.get(path.as_ref())?;
+            (entry.size == size && entry.modified == mtime && entry.text.contains(search)).then(|| path.into_owned())
         })
         .collect()
 }

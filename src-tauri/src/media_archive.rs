@@ -268,6 +268,7 @@ pub(crate) fn run(core: &Shared) -> Result<usize, String> {
             continue;
         };
         let target = root.join(relative);
+        let Some(_slot) = heavy_work::try_background() else { break };
         let _storage = core.storage_lock.lock().unwrap();
         let Ok(metadata) = fs::metadata(source) else {
             continue;
@@ -306,6 +307,7 @@ pub fn run_media_archive(core: tauri::State<Shared>) -> Result<usize, String> {
 
 #[tauri::command(async)]
 pub fn bring_media_back(core: tauri::State<Shared>, payload: String) -> Result<String, String> {
+    let _slot = heavy_work::enter(true);
     let _operation = core
         .archive
         .operation

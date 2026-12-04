@@ -20,6 +20,11 @@ pub(crate) fn game_in_front(core: &Core, settings: &Settings) -> bool {
 
 /// Stops a recording before the drive fills, and warns once when space gets low.
 pub(crate) fn check_free_space(core: &Shared, settings: &Settings, recording: bool, warned: &mut bool) {
+    let warn_below = (settings.low_space_warn_gb * 1e9) as u64;
+    if !recording && warn_below == 0 {
+        *warned = false;
+        return;
+    }
     let folder = PathBuf::from(&settings.output_dir);
     let Some(existing) = folder.ancestors().find(|p| p.exists()) else { return };
     let tested = *core.test_free_bytes.lock().unwrap();
@@ -32,7 +37,6 @@ pub(crate) fn check_free_space(core: &Shared, settings: &Settings, recording: bo
         }
         let _ = core.app.emit("feedback", json!({ "kind": "low-space", "ok": false, "message": message }));
     }
-    let warn_below = (settings.low_space_warn_gb * 1e9) as u64;
     if warn_below > 0 && free < warn_below {
         if !*warned {
             *warned = true;
@@ -95,13 +99,13 @@ pub(crate) fn watch_memory(core: Shared) {
             core.engine.prune_disk();
         }
         let status = core.engine.status();
+        if !status.buffering || status.privacy_paused || status.buffer_on_disk || !core.settings.lock().unwrap().free_memory_in_games || running_game(&core).is_none() {
+            low_readings = 0;
+            continue;
+        }
         let capture = core.engine.current_settings();
-        let worth_it = core.settings.lock().unwrap().free_memory_in_games
-            && status.buffering
-            && !status.buffer_on_disk
-            && running_game(&core).is_some()
-            && estimate_buffer_mb(capture.buffer_seconds, capture.bitrate_kbps) >= MOVE_BUFFER_FROM_MB;
-        let low = worth_it && win32::memory_status().is_some_and(|(free, total)| free < LOW_MEMORY_BYTES.max((total as f64 * LOW_MEMORY_SHARE) as u64));
+        let buffer_mb = estimate_buffer_mb(capture.buffer_seconds, capture.bitrate_kbps);
+        let low = buffer_mb >= MOVE_BUFFER_FROM_MB && win32::memory_status().is_some_and(|(free, total)| free < LOW_MEMORY_BYTES.max((total as f64 * LOW_MEMORY_SHARE) as u64));
         low_readings = if low { low_readings + 1 } else { 0 };
         if low_readings < LOW_MEMORY_READINGS {
             continue;
@@ -109,8 +113,7 @@ pub(crate) fn watch_memory(core: Shared) {
         low_readings = 0;
         match core.engine.move_buffer_to_disk() {
             Ok(()) => {
-                let freed = estimate_buffer_mb(capture.buffer_seconds, capture.bitrate_kbps);
-                core.log_ui(&format!("memory was low during a game, so the buffer moved to disk, freeing about {freed} MB"));
+                core.log_ui(&format!("memory was low during a game, so the buffer moved to disk, freeing about {buffer_mb} MB"));
                 let message = "Memory was low, so the buffer moved to disk. Nothing in it was lost.";
                 if core.settings.lock().unwrap().toast_enabled {
                     win32::show_toast(message);
@@ -273,6 +276,8 @@ pub(crate) fn watch_engine(core: Shared) {
     let mut hardware_seen: Option<String> = None;
     let mut encoder_retries = 0u32;
     let mut encoder_tried_at = Instant::now();
+    let mut previous_encoder = None;
+    let mut capture_failed = false;
     loop {
         thread::sleep(HEALTH_CHECK_EVERY);
         if core.quitting.load(Ordering::SeqCst) || core.paused.load(Ordering::SeqCst) {
@@ -280,13 +285,29 @@ pub(crate) fn watch_engine(core: Shared) {
             continue;
         }
         let status = core.engine.status();
+        if status.state == "error" && !capture_failed {
+            core.activity.incident(status.message.clone().unwrap_or_else(|| "Capture stopped unexpectedly".into()));
+            capture_failed = true;
+        } else if status.state == "ready" && capture_failed {
+            core.activity.incident("Capture restarted after an error".into());
+            capture_failed = false;
+        }
         if status.state == "ready" {
+            if status.recording_only && !status.recording {
+                if let Err(error) = core.engine.restore_replay_after_recording() {
+                    core.log_ui(&format!("Couldn't resume the replay buffer: {error}"));
+                }
+            }
             failed_at = None;
             let since = *ready_since.get_or_insert_with(Instant::now);
             if since.elapsed() >= HEALTHY_AFTER {
                 tries = 0;
             }
             let in_use = core.engine.encoder_in_use();
+            if let (Some(old), Some(new)) = (&previous_encoder, &in_use) {
+                if old != new { core.activity.incident(format!("Encoder changed from {old} to {new}")); }
+            }
+            previous_encoder = in_use.clone();
             let software_gpu = core.engine.on_software_gpu();
             let chosen = core.settings.lock().unwrap().encoder.clone();
             // Only a proper graphics driver counts, and only the best encoder seen, so a later fallback shows.
@@ -358,7 +379,7 @@ pub(crate) fn watch_games(core: Shared) {
     let mut handled: Option<String> = None;
     let mut started_recording = false;
     let mut gone_polls = 0;
-    let mut session_start: Option<f64> = None;
+    let mut session_start: Option<(String, f64)> = None;
     let mut storage_polls = 0;
     let mut warned_space = false;
     loop {
@@ -376,6 +397,7 @@ pub(crate) fn watch_games(core: Shared) {
             last_seen = Instant::now();
         }
         check_free_space(&core, &base, recording, &mut warned_space);
+        if core.engine.status().privacy_paused { continue; }
 
         // The buffer stops a while after the game closes, so its last moments can still be clipped.
         if core.paused.load(Ordering::SeqCst) {
@@ -416,7 +438,10 @@ pub(crate) fn watch_games(core: Shared) {
         match &game {
             Some(exe) => {
                 gone_polls = 0;
-                session_start.get_or_insert_with(now_ms);
+                session_start.get_or_insert_with(|| {
+                    let label = base.game_profiles.iter().find(|p| &p.exe == exe).map(|p| p.name.clone()).unwrap_or_else(|| exe.clone());
+                    (label, now_ms())
+                });
                 let wants_recording = base.game_profiles.iter().any(|p| &p.exe == exe && p.auto_record);
                 let settled = wanted == *core.active_profile.lock().unwrap() && core.engine.status().buffering;
                 if handled.as_ref() != Some(exe) && settled {
@@ -430,14 +455,16 @@ pub(crate) fn watch_games(core: Shared) {
                 gone_polls += 1;
                 if gone_polls >= GAME_GONE_POLLS {
                     handled = None;
-                    if let Some(start) = session_start.take() {
-                        end_session(&core, start);
-                    }
                     if started_recording {
                         started_recording = false;
                         if recording {
                             let _ = core.toggle_record();
                         }
+                    }
+                    if recording {
+                        session_start.get_or_insert_with(|| (if base.records_card() { "Capture card" } else { "Desktop" }.into(), now_ms()));
+                    } else if let Some((name, start)) = session_start.take() {
+                        end_session(&core, name, start);
                     }
                 }
             }
@@ -446,9 +473,15 @@ pub(crate) fn watch_games(core: Shared) {
 }
 
 /// When a game closes having saved clips, says how many, so they can be looked over together.
-pub(crate) fn end_session(core: &Core, start_ms: f64) {
+pub(crate) fn end_session(core: &Core, name: String, start_ms: f64) {
     let end_ms = now_ms();
-    let clips = list_media(core).iter().filter(|m| m.kind == "clip" && m.mtime >= start_ms && m.mtime <= end_ms).count();
+    let (clips, has_media) = {
+        let mut catalogue = core.catalogue.lock().unwrap();
+        let mut matching = catalogue.entries(&core.engine).filter(|item| (start_ms..=end_ms).contains(&item.modified)).peekable();
+        let has_media = matching.peek().is_some();
+        (matching.filter(|item| item.kind == "clip").count(), has_media)
+    };
+    if has_media { core.activity.session(name, start_ms, end_ms); }
     if clips == 0 {
         return;
     }

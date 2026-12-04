@@ -1,6 +1,7 @@
 #![windows_subsystem = "windows"]
 
 mod api;
+mod activity;
 mod advanced;
 mod audio_check;
 mod capture;
@@ -19,10 +20,12 @@ mod loud;
 mod overlaps;
 mod previews;
 mod reel;
+mod recording_recovery;
 mod render;
 mod settings;
 mod studio;
 mod highlights;
+mod heavy_work;
 mod instant_replay;
 mod screenshot_ocr;
 mod library_backup;
@@ -88,6 +91,7 @@ const PUSH_TO_TALK_IDLE: Duration = Duration::from_millis(500);
 const WAITING_FOR_GAME: &str = "Afterclip only buffers while a game is open. Start a game, or turn this off in Settings, under Video.";
 
 struct Core {
+    activity: activity::Activity,
     catalogue: Mutex<catalogue::Catalogue>,
     archive: media_archive::Archive,
     app: AppHandle,
@@ -176,6 +180,16 @@ fn now_ms() -> f64 {
 }
 
 type Shared = Arc<Core>;
+
+fn change_privacy(core: &Shared) -> Result<bool, String> {
+    let _guard = core.restart_lock.lock().unwrap();
+    let pause = core.engine.toggle_privacy()?;
+    refresh_tray(core);
+    if let Some(tray) = core.app.tray_by_id("afterclip") {
+        let _ = tray.set_tooltip(Some(if pause { "Afterclip · Privacy paused" } else { "Afterclip" }));
+    }
+    Ok(pause)
+}
 
 /// Updates hold off during these, so they never interrupt anything.
 pub(crate) fn on_game_or_recording(core: &Shared) -> bool {
@@ -372,7 +386,7 @@ impl Core {
         let storage_guard = star.then(|| self.storage_lock.lock().unwrap());
         match self.engine.clip(seconds) {
             Ok(result) => {
-                self.catalogue.lock().unwrap().invalidate();
+                self.catalogue.lock().unwrap().file_changed(Path::new(&result.file));
                 self.remember_camera(Path::new(&result.file), camera);
                 if star || tag.is_some() {
                     let name = Path::new(&result.file).file_name().unwrap_or_default().to_string_lossy().into_owned();
@@ -422,10 +436,14 @@ impl Core {
         }
         match self.engine.toggle_record() {
             Ok(recording) => {
-                if let Some(file) = self.engine.recording_file().filter(|_| recording) {
-                    self.remember_camera(&file, self.camera_place());
+                if recording {
+                    // The replay buffer and recording can both pick up a start tone through desktop audio.
+                    if let Some(file) = self.engine.recording_file() {
+                        self.remember_camera(&file, self.camera_place());
+                    }
+                } else {
+                    self.tone(&[880.0, 660.0]);
                 }
-                self.tone(if recording { &[660.0, 880.0] } else { &[880.0, 660.0] });
                 let _ = self.app.emit("feedback", json!({ "kind": "record", "ok": true, "recording": recording }));
                 Ok(recording)
             }
@@ -526,7 +544,7 @@ impl Core {
         }
         match self.engine.screenshot() {
             Ok(file) => {
-                self.catalogue.lock().unwrap().invalidate();
+                self.catalogue.lock().unwrap().file_changed(&file);
                 self.tone(&[1320.0]);
                 if self.settings.lock().unwrap().toast_enabled {
                     win32::show_toast("Screenshot saved");
@@ -797,10 +815,12 @@ impl ApiHandlers for Api {
         Ok(json!({ "file": clip }))
     }
     fn compress_last_clip(&self) -> Result<Value, String> {
+        let _slot = heavy_work::enter(true);
         let clip = PathBuf::from(last_clip(&self.0)?);
         self.0.compress(&clip, &clip, &self.0.share_audio(&[])).map(|file| json!({ "file": file }))
     }
     fn send_last_clip(&self) -> Result<Value, String> {
+        let _slot = heavy_work::enter(true);
         let clip = last_clip(&self.0)?;
         self.0.send_to_discord(Path::new(&clip), self.0.first_webhook(), &self.0.share_audio(&[])).map(|_| json!({ "file": clip }))
     }
@@ -811,6 +831,7 @@ impl ApiHandlers for Api {
         *self.0.test_free_bytes.lock().unwrap() = bytes;
     }
     fn vertical_last_clip(&self) -> Result<Value, String> {
+        let _slot = heavy_work::enter(true);
         let clip = PathBuf::from(last_clip(&self.0)?);
         self.0.make_vertical(&clip, &clip, &self.0.share_audio(&[])).map(|file| json!({ "file": file }))
     }
@@ -937,6 +958,10 @@ fn register_hotkeys(core: &Shared) {
         thread::spawn(move || {
             if let Err(error) = instant_replay::show(&core) { core.fail("replay", error); }
         });
+    }));
+    register(&settings.privacy_hotkey, Box::new(|core| {
+        let core = Arc::clone(core);
+        thread::spawn(move || { let _ = change_privacy(&core); });
     }));
     register(&settings.mic_hotkey, Box::new(|core| {
         let core = Arc::clone(core);
@@ -1105,6 +1130,11 @@ fn toggle_record(core: tauri::State<Shared>) -> Result<Value, String> {
 #[tauri::command(async)]
 fn pause_recording(core: tauri::State<Shared>) -> Result<(), String> {
     core.engine.pause_recording()
+}
+
+#[tauri::command(async)]
+fn toggle_privacy(core: tauri::State<Shared>) -> Result<bool, String> {
+    change_privacy(&core)
 }
 
 #[tauri::command(async)]
@@ -1336,7 +1366,12 @@ fn share_clip(core: tauri::State<Shared>, payload: ShareArgs) -> Result<Option<S
     run_share(&core, payload)
 }
 
-fn run_share(core: &Shared, mut payload: ShareArgs) -> Result<Option<String>, String> {
+fn run_share(core: &Shared, payload: ShareArgs) -> Result<Option<String>, String> {
+    let _slot = heavy_work::enter(true);
+    run_share_with_slot(core, payload)
+}
+
+fn run_share_with_slot(core: &Shared, mut payload: ShareArgs) -> Result<Option<String>, String> {
     if core.archive.contains(Path::new(&payload.file)) { return Err("Bring this item back to this PC before making a share copy.".into()); }
     let path = own_media(&core, &payload.file)?;
     if let Some(name) = &payload.recipe {
@@ -1762,6 +1797,9 @@ fn apply_settings(core: &Shared, change: impl FnOnce(&Settings) -> Result<Settin
     clean.stream_deck_offer_seen = current.stream_deck_offer_seen.clone();
     let effective = core.effective(&clean);
     let restart = core.engine.current_settings().needs_engine_restart(&effective);
+    if restart && core.engine.status().privacy_paused {
+        return Err("Resume capture before changing settings that restart it.".into());
+    }
     if restart && core.engine.status().recording {
         return Err("Stop recording before changing these settings".into());
     }
@@ -1811,6 +1849,14 @@ fn apply_settings(core: &Shared, change: impl FnOnce(&Settings) -> Result<Settin
     } else {
         // Settings that apply without a restart, such as how long recordings split.
         let silenced = effective.mic_muted;
+        if core.engine.status().state == "ready" {
+            for (index, (new, old)) in effective.audio_sources.iter().zip(&current.audio_sources).enumerate() {
+                if new.volume != old.volume { let _ = core.engine.set_volume(index as i64, new.volume); }
+            }
+            if effective.game_audio_volume != current.game_audio_volume {
+                let _ = core.engine.set_volume(-1, effective.game_audio_volume);
+            }
+        }
         core.engine.use_settings(effective);
         // Push-to-talk, or the webcam, may have just been turned on or off.
         if core.engine.status().buffering {
@@ -2050,6 +2096,7 @@ fn sync_angle(core: tauri::State<Shared>, payload: String) -> Result<Value, Stri
 
 #[tauri::command(async)]
 fn export_edit(core: tauri::State<Shared>, payload: ExportArgs) -> Result<String, String> {
+    let _slot = heavy_work::enter(true);
     let core: Shared = Arc::clone(&core);
     if payload.segments.is_empty() {
         return Err("Add a clip first".into());
@@ -2254,7 +2301,9 @@ fn main() {
         .plugin(tauri_plugin_global_shortcut::Builder::new().build())
         .plugin(tauri_plugin_dialog::init())
         .invoke_handler(tauri::generate_handler![
-            state, estimate, installed_memory_mb, clip, share_clip, toggle_record, toggle_mic, toggle_clean_mic, add_marker, screenshot, set_volume, set_meters, levels, loud_level, stats, close_panel, open, reveal, start_drag, trash, restore, dismiss_session, set_favourite, set_tags, rename_clip, clip_tracks, check_update, install_update, skip_update, dismiss_patch_notes, install_stream_deck_plugin, dismiss_stream_deck_plugin, media::thumbnail, media::preview_strip, media::find_overlaps, media::keep_overlap, media::clip_loudness, pick_folder, save_diagnostics, new_api_key, export_settings,
+            state, estimate, installed_memory_mb, clip, share_clip, toggle_record, toggle_privacy, toggle_mic, toggle_clean_mic, add_marker, screenshot, set_volume, set_meters, levels, loud_level, stats, close_panel, open, reveal, start_drag, trash, restore, dismiss_session, set_favourite, set_tags, rename_clip, clip_tracks, check_update, install_update, skip_update, dismiss_patch_notes, install_stream_deck_plugin, dismiss_stream_deck_plugin, media::thumbnail, media::preview_strip, media::find_overlaps, media::keep_overlap, media::clip_loudness, pick_folder, save_diagnostics, new_api_key, export_settings,
+            activity::capture_incidents, activity::session_history,
+            recording_recovery::interrupted_recordings, recording_recovery::recover_recording, recording_recovery::dismiss_interrupted_recording,
  import_settings, running_apps, pick_game, audio_choices, camera_choices, card_choices, card_preview, card_modes, display_info,
             save_settings, switch_capture_source, restart_admin, window_ready, open_editor, editor_files, export_edit,
             open_share, share_source, share_duration, save_share_recipe, delete_share_recipe,
@@ -2263,6 +2312,7 @@ fn main() {
             library_backup::backup_library, library_backup::restore_library,
             media_archive::choose_archive_folder, media_archive::configure_media_archive, media_archive::run_media_archive, media_archive::bring_media_back,
             performance_report::capture_performance_report,
+            performance_report::capture_baseline, performance_report::save_capture_baseline,
             share_video_tracks, render::export_webcam,
             screenshot_ocr::screenshots_to_index, screenshot_ocr::screenshot_image, screenshot_ocr::save_screenshot_text, screenshot_ocr::screenshot_index_busy,
             save_game_layout, pick_angle, sync_angle,
@@ -2335,7 +2385,9 @@ fn main() {
                 match event {
                     EngineEvent::Status(status) => { let _ = events.emit("status", status); }
                     EngineEvent::RecordingSaved(file) => {
-                        if let Some(core) = events.try_state::<Shared>() { core.catalogue.lock().unwrap().invalidate(); }
+                        if let Some(core) = events.try_state::<Shared>() {
+                            core.catalogue.lock().unwrap().file_changed(Path::new(&file));
+                        }
                         let _ = events.emit("feedback", json!({ "kind": "recording-saved", "ok": true, "file": file }));
                     }
                     EngineEvent::Warning(message) => {
@@ -2346,6 +2398,7 @@ fn main() {
 
             let _ = fs::create_dir_all(&home);
             let core: Shared = Arc::new(Core {
+                activity: activity::Activity::load(user_data.join("capture-history.json")),
                 catalogue: Mutex::new(catalogue::Catalogue::default()),
                 archive: media_archive::Archive::load(home.join("archive.json")),
                 app: handle.clone(),
@@ -2401,6 +2454,7 @@ fn main() {
             let toast_settings = Arc::clone(&shared_settings);
             let warned_no_picture = Arc::new(AtomicBool::new(false));
             let suggested_card_hdr = AtomicBool::new(false);
+            let capture_condition = Mutex::new("");
             let manager = CaptureManager::start(
                 Arc::clone(&engine),
                 move || {
@@ -2418,6 +2472,19 @@ fn main() {
                 move || profile_settings.lock().unwrap().game_profiles.iter().map(|p| p.exe.clone()).collect(),
                 move |state| {
                     let _ = capture_events.emit("capture", state);
+                    let condition = if state.no_picture || state.no_signal { "card signal lost" }
+                        else if state.mode == "fallback" { "game hook fell back to monitor capture" }
+                        else { "" };
+                    let mut previous = capture_condition.lock().unwrap();
+                    if condition != *previous {
+                        if let Some(core) = capture_events.try_state::<Shared>() {
+                            let message = if condition.is_empty() { format!("Capture recovered after {}", *previous) }
+                                else { condition.to_string() };
+                            core.activity.incident(message);
+                        }
+                        *previous = condition;
+                    }
+                    drop(previous);
                     // Said once each time it happens, since the panel is usually closed while playing.
                     if state.no_picture && !warned_no_picture.swap(true, Ordering::SeqCst) {
                         if toast_settings.lock().unwrap().toast_enabled {
@@ -2538,6 +2605,7 @@ fn main() {
             RunEvent::Exit => {
                 if let Some(core) = app.try_state::<Shared>() {
                     if !core.quitting.swap(true, Ordering::SeqCst) {
+                        core.studio.wake_queue();
                         // Waits for the engine, so a running recording is finalized before the process ends.
                         core.engine.stop();
                     }

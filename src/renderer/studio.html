@@ -24,8 +24,16 @@
   <section class="studio-card">
     <h2>Capture performance report</h2>
     <p class="note">Samples five seconds of capture and times how long a temporary replay takes to save. Run again after changing settings to compare.</p>
-    <button id="measure-capture" class="small">Run capture test</button>
+    <div class="row wrap">
+      <button id="measure-capture" class="small">Run capture test</button>
+      <button id="save-capture-baseline" class="small" disabled>Save latest as baseline</button>
+    </div>
     <div id="capture-reports" class="studio-list" aria-live="polite"></div>
+  </section>
+  <section class="studio-card">
+    <h2>Capture interruption history</h2>
+    <button id="load-incidents" class="small">Show capture history</button>
+    <ul id="capture-incidents" class="studio-list"></ul>
   </section>
   <section class="studio-card">
     <h2>Library backup</h2>
@@ -54,6 +62,12 @@
       <button id="recovery-restore" class="small primary">Restore latest</button>
     </div>
     <p id="recovery-latest" class="note"></p>
+  </section>
+  <section class="studio-card">
+    <h2>Interrupted recordings</h2>
+    <p class="note">Recover a playable copy of a recording interrupted by a crash or power loss.</p>
+    <button id="find-interrupted" class="small">Check for recordings</button>
+    <div id="interrupted-recordings" class="studio-list"></div>
   </section>
   <section class="studio-card">
     <h2>Import clips</h2>

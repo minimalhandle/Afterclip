@@ -32,6 +32,8 @@ Press a hotkey, click the panel or tap a Stream Deck key. Set your buffer in min
 
 **Keep the buffer on disk**, in **Settings > Video**, writes a long buffer to your save drive as it goes, in one-minute files, instead of holding it in memory. A 30-minute buffer at High quality would otherwise take about 9 GB of RAM. The last 40 seconds stay in memory, so short clips still save at once, and longer ones are joined from the files without re-encoding. Older files are deleted as they fall out of the buffer. Even with it off, when memory runs low during a game, Afterclip moves the buffer to disk by itself so the game keeps its memory. Nothing in the buffer is lost, and it goes back into memory when the game closes.
 
+**Replay memory budget**, in **Settings > Video**, limits how much encoded replay footage is held in RAM. Settings estimates how much replay time fits at your current bitrate. Set the budget to 0 for automatic sizing, or combine a smaller RAM budget with disk buffering for longer history.
+
 **Clip loud moments**, in **Settings > Controls**, saves a clip by itself during a game when your mic or the game stays loud for a moment, such as when you shout. Each one ends 3 seconds after the moment, is tagged #auto, and never overlaps the last one. A live meter shows how loud it hears you, so you can set the line just above your normal talking. It reads the levels Windows already measures, so it adds nothing to capture, and it never listens to a mic that's muted in clips.
 
 **Named markers** give a hotkey a name, such as clutch or fail. During a recording, it adds a chapter with that name. Otherwise, it saves a clip tagged with it.
@@ -43,6 +45,8 @@ The glass card at the top of the panel shows your buffer. The timer shows how mu
 Afterclip spots exclusive and borderless fullscreen games by itself and hooks them directly. A game you add under **Settings > Games** is captured even when it plays in a window. Until the hook connects, or if it fails, it records that game's monitor so you still have footage. Without a game, it records your primary monitor, or with **Only buffer during games** on, it stops the buffer until a game opens, to free memory and GPU on the desktop. New installs have it on, and start at **Medium** quality (1080p at 60 fps, 20 Mbps), which is light on the GPU and needs about half the memory of High.
 
 In **Settings > Video**, **PC capture target** pins Afterclip to a monitor, window, or region of a monitor. Region coordinates are pixels from that monitor’s top-left corner. Use **Watch instant replay** on the home panel or assign its hotkey under **Controls** to open a temporary ten-second replay in a floating window.
+
+Use **Privacy pause** on the home panel, from the tray, or with a hotkey in **Settings > Controls** to block video and audio from capture. A running recording contains blank video and silence during the pause. You can save the pre-pause RAM replay while paused. RAM replay starts fresh when capture resumes.
 
 ### Vertical mode
 
@@ -58,6 +62,7 @@ Turn on **Record a capture card** in **Settings > Video** to clip and record a c
 - **Save before switching:** choose **Save last 30s** or **Save whole buffer** in the home panel. Afterclip saves the replay before it changes sources.
 - **Capture presets:** under **Settings > Video**, name and save a card's video and audio settings, then apply them again when you change consoles or inputs.
 - **Pause when there's no signal:** after a minute of the card's NO SIGNAL screen, such as with the console off, the buffer pauses so your graphics card isn't encoding a blank screen. It starts again within a few seconds of a picture arriving. Otherwise the buffer runs all the time, even with **Only buffer during games** on.
+- **Signal monitoring:** a steady picture needs fewer GPU readbacks. Afterclip checks more often while looking for a signal or showing the card preview.
 - **Named for the card:** clips and recordings start with the card's model name, such as `Elgato 4K X`. With game folders on, card captures go in a CaptureCard folder. The panel says when the card sends no picture, usually because another app has it open.
 
 ### Your webcam
@@ -69,6 +74,8 @@ Turn on **Record a capture card** in **Settings > Video** to clip and record a c
 ### Full-session recording
 
 Record whole sessions while the clip buffer keeps running, with no extra encode. Long recordings can split into a new file on a timer, and markers become chapters in the file.
+
+**Recording-only mode**, in **Settings > Video**, turns off replay buffering during a full recording to free replay memory and avoid disk buffer writes. The buffer starts fresh when the recording stops. Recordings start silently, and the stop beep follows the **Beeps** setting in **Settings > General > Notifications**.
 
 Turn on **Enable recording pause** in **Settings > Video** before starting. The home panel then offers **Pause** and **Resume**. This mode uses independent recording encoders so the clip buffer keeps filling during a pause.
 
@@ -88,6 +95,7 @@ Open a saved recording in **Edit and share**, then choose **Marker highlights**.
 - **Clean Mic** removes background noise and keyboard sound with one click.
 - **Mic mute** silences your mic in clips and recordings only, so calls aren't affected.
 - **Push to talk** only puts your mic in clips while you hold a key or a mouse side button. Your game still gets the press.
+- **Audio routing presets** save selected devices and apps, main mix and track assignments, volumes, and push-to-talk together. Save and apply a named setup in **Settings > Audio**, for example when switching between PC with Discord and a console setup.
 
 ### Share anywhere
 
@@ -105,17 +113,21 @@ Open **View all**, choose **Screenshots**, and type text visible in a screenshot
 
 **View all** shows every clip and recording, with search, a game filter and sorting. Star your favourites, rename clips to something you'll recognise, and tag them, such as #funny, to find them by tag later. Move the mouse across a video's thumbnail to scrub through it without opening it. Afterclip can also save into a folder for each game. **Make a reel** opens everything the filters show, such as your favourites or one tag, in the editor, oldest first, ready to trim and merge into one video. **Weekly reel**, in **Settings > Clips and sharing**, does this by itself once a week: it joins the last 30 seconds of each of the week's favourites, or clips with a tag you choose, into one video tagged #reel, without re-encoding and only while no game is open. **Find overlapping clips** finds clips saved so close together that they show the same moment, such as pressing the clip key twice, and offers to move the shorter one to the Recycle Bin. Favourites are never suggested. Right-click a clip, or use its ⋯ button, for its menu. Deleting moves files to the Recycle Bin, with an **Undo** that puts them back, favourite star and tags included, and the Delete key deletes whatever you've selected. After a game closes, the home page says how many clips that **session** saved, and Review shows just those. A **storage limit** keeps things under control: above it, your oldest clips go to the Recycle Bin, and favourites are never touched. When your drive runs low, Afterclip warns you, and a recording stops safely before the drive fills.
 
+**Session history** in **View all** lets you review earlier sessions. Select a session and switch between the Clips, Recordings, and Screenshots tabs to see what was saved during it. Open a recording in **Edit and share** to find its markers.
+
 ### Tools
 
 **Tools** is available from the home panel.
 
 - **Batch export:** run a share recipe on every clip you selected in the library, one after another. The queue can pause, and can wait while you're in a game or recording.
 - **Replay recovery:** saves a recoverable copy of the buffer about every 30 seconds, within a disk cap you set, so a crash doesn't lose it. **Restore latest** brings it back.
+- **Interrupted recordings:** choose **Check for recordings**, then **Recover copy** to try to save playable footage from a recording interrupted by a crash or power loss. Recovery depends on the data the file contains and keeps the original intact.
 - **Import clips:** copies MP4, MKV and MOV files into Afterclip, or watches a folder and imports new clips once they finish writing.
 - **Audio setup check:** reads your sources and mixer, maps game, mic and chat, and records four seconds to check them. Voicemeeter channels use the names shown in Sleekmeeter.
 - **Library backup:** save a ZIP with media, favourites, tags and drafts to another drive or NAS. Restore it into the configured save location, preserving timestamps and updating draft paths. A restore stops if a destination file already exists.
 - **Automatic media archiving** moves older clips, recordings and screenshots to a second drive or network share after the number of days you choose. Older items stay in the library and show whether the archive is online. **Bring back to this PC** returns an item to the active save location and keeps it there. Automatic transfers start while you are out of games and full recordings.
-- **Capture performance report** takes a five-second sample of capture CPU, memory, skipped frames and writes, then times a temporary replay save. Run it again with different settings to compare the two results.
+- **Capture performance report** takes a five-second sample of capture CPU, memory, skipped frames and writes, then times a temporary replay save. Choose **Save latest as baseline** to keep a result, including its build version, and compare it side by side with a later run.
+- **Capture interruption history** shows when Afterclip detected signal loss, switched from a game hook to monitor capture, changed encoders, or recovered from a capture error.
 
 ### Settings for each game
 
@@ -127,7 +139,7 @@ Give any game its own quality, frame rate, buffer length and game audio setting,
 
 ### A lossless editor
 
-Trim with drag handles, reorder clips, and merge them into one video. The trim bar shows how loud each part of the clip is, and **Loudest moment** jumps to the loudest part. The default export copies the video from a nearby keyframe and keeps separate audio tracks. Turn on **Precise trim** in the editor or **Edit and share** to enter exact times and re-encode at those cut points. Both modes leave the originals as they were.
+Trim with drag handles, reorder clips, and merge them into one video. The trim bar shows how loud each part of the clip is, and **Loudest moment** jumps to the loudest part. The default export copies the video from a nearby keyframe and keeps separate audio tracks. Turn on **Precise trim** in the editor or **Edit and share** to enter exact cut times. Eligible H.264 trims copy the middle and encode only the boundary video and audio. Other precise trims use a full encode. Both modes preserve the original files.
 
 Use **Save draft** and **Load draft** to come back to an edit later. The editor saves one timeline with its order, trim points and track volumes. **Edit and share** saves a draft per clip, including its trim, crop, pinned regions and privacy edits.
 
@@ -251,7 +263,9 @@ Afterclip has three parts of its own, and never starts the OBS app:
 Some details:
 
 - **Engine link:** the app talks to the engine over private pipes. If the app dies for any reason, the pipes close, and the engine finalizes any recording and exits.
-- **Clip lengths.** Afterclip can write the requested range directly from the RAM buffer. The cut snaps to a keyframe and keeps the original encoded video and audio. Longer clips can be joined from the disk buffer, and the full-buffer save-and-trim path is available as a fallback for RAM saves.
+- **Replay buffering.** One encoded packet buffer serves clip saves, replay checkpoints and privacy pause. RAM clips are written directly from the requested range, starting at a keyframe. Longer clips can be joined from disk segments, whose end times are recorded at rotation and durations cached on first read.
+- **Background work.** Exports, previews, library backups and archiving share a concurrency limit. The batch worker sleeps when the queue is empty or paused. Game audio reuses Windows device connections and refreshes them when Windows reports a change. The Games picker polls only when its settings pane is focused, and background free-space checks are skipped when warnings are off and no recording is running.
+- **Library queries.** Saving a clip, screenshot or recording updates its own catalogue entry. Library search filters the catalogue and sorts just the requested page before building its rows. Stream Deck actions that use the latest clip find it in one pass.
 - **Network:** the engine listens on no ports. OBS's game capture plugin connects out to `obsproject.com` to update its game compatibility list. Automatic updates check this repository's latest release on GitHub. **Send to Discord** only connects when you use it, and only to Discord's own addresses. With **Count me as an Afterclip user** on, it posts a random ID and its version to `afterclip.app/api/ping` once a day. The server keeps one row per ID per day and no IP addresses; its code is in `server/usage`. The Stream Deck plugin uses a token-protected API on `127.0.0.1:4467`. With **Allow a Stream Deck on another PC** on, it also listens on your local network on port 4468, or one you choose, and every request must carry the key from the address. A wrong key is answered slowly, so guessing it is impractical. The connection isn't encrypted, so use it on your own network, not on shared Wi-Fi. **New key** in Settings stops an old address working.
 - **Library data:** favourites, tags, where a clip's webcam sat, and which game a renamed clip came from, are kept in `%LOCALAPPDATA%\Afterclip\library.json`. Clips stay ordinary files.
 - **Where things live:** the app is in `C:\Program Files\Afterclip`, and your clips, recordings and screenshots are in your save folder, with a hidden `.staging` folder beside them for files being written. Everything else, including settings, thumbnails, previews and logs, is in `%LOCALAPPDATA%\Afterclip`.

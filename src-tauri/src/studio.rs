@@ -4,6 +4,7 @@ use std::fs::{File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom};
 use std::os::windows::fs::OpenOptionsExt;
 use std::sync::atomic::AtomicBool;
+use std::sync::Condvar;
 use tiny_http::{Header, Method, Response, Server, StatusCode};
 
 const STUDIO: &str = "studio";
@@ -38,6 +39,7 @@ struct Job {
 pub struct Studio {
     prefs: Mutex<Preferences>,
     jobs: Mutex<VecDeque<Job>>,
+    queue_changed: Condvar,
     batch_selection: Mutex<Vec<String>>,
     next_job: AtomicU64,
     paused: AtomicBool,
@@ -72,6 +74,7 @@ impl Studio {
         Self {
             prefs: Mutex::new(prefs),
             jobs: Mutex::new(VecDeque::new()),
+            queue_changed: Condvar::new(),
             batch_selection: Mutex::new(Vec::new()),
             next_job: AtomicU64::new(1),
             paused: AtomicBool::new(false),
@@ -89,6 +92,11 @@ impl Studio {
         json_file::write(&dir().join("settings.json"), &updated, |bytes| serde_json::from_slice::<Preferences>(bytes).is_ok()).map_err(|e| e.to_string())?;
         *prefs = updated;
         Ok(())
+    }
+
+    pub(crate) fn wake_queue(&self) {
+        let _jobs = self.jobs.lock().unwrap();
+        self.queue_changed.notify_one();
     }
 }
 
@@ -655,40 +663,48 @@ pub fn enqueue_batch(core: tauri::State<Shared>, payload: Batch) -> Result<(), S
             detail: String::new(),
         });
     }
+    core.studio.queue_changed.notify_one();
     Ok(())
 }
 
 #[tauri::command]
 pub fn control_batch(core: tauri::State<Shared>, payload: (bool, bool, Option<u64>)) {
+    let mut jobs = core.studio.jobs.lock().unwrap();
     core.studio.paused.store(payload.0, Ordering::Relaxed);
     core.studio
         .pause_in_game
         .store(payload.1, Ordering::Relaxed);
     if let Some(id) = payload.2 {
-        if let Some(job) = core
-            .studio
-            .jobs
-            .lock()
-            .unwrap()
-            .iter_mut()
-            .find(|j| j.id == id && j.status == "failed")
+        if let Some(job) = jobs.iter_mut().find(|j| j.id == id && j.status == "failed")
         {
             job.status = "waiting";
             job.detail.clear();
         }
     }
+    core.studio.queue_changed.notify_one();
 }
 
 pub fn watch_queue(core: Shared) {
-    while !core.quitting.load(Ordering::Relaxed) {
-        thread::sleep(Duration::from_millis(500));
-        if core.studio.paused.load(Ordering::Relaxed)
-            || (core.studio.pause_in_game.load(Ordering::Relaxed) && on_game_or_recording(&core))
-        {
+    let studio = &core.studio;
+    loop {
+        let jobs = studio.jobs.lock().unwrap();
+        let jobs = studio.queue_changed.wait_while(jobs, |jobs| {
+            !core.quitting.load(Ordering::Relaxed)
+                && (studio.paused.load(Ordering::Relaxed) || !jobs.iter().any(|job| job.status == "waiting"))
+        }).unwrap();
+        if core.quitting.load(Ordering::Relaxed) { return; }
+        drop(jobs);
+        let blocked_by_capture = studio.pause_in_game.load(Ordering::Relaxed) && on_game_or_recording(&core);
+        let slot = (!blocked_by_capture).then(heavy_work::try_background).flatten();
+        let Some(_slot) = slot else {
+            // Only a pending job needs to retry while gameplay or another worker owns the slot.
+            let jobs = studio.jobs.lock().unwrap();
+            drop(studio.queue_changed.wait_timeout(jobs, Duration::from_millis(500)).unwrap());
             continue;
-        }
+        };
         let job = {
-            let mut queue = core.studio.jobs.lock().unwrap();
+            let mut queue = studio.jobs.lock().unwrap();
+            if studio.paused.load(Ordering::Relaxed) || core.quitting.load(Ordering::Relaxed) { continue; }
             queue.iter_mut().find(|j| j.status == "waiting").map(|job| {
                 job.status = "running";
                 job.clone()
@@ -697,7 +713,7 @@ pub fn watch_queue(core: Shared) {
         let Some(job) = job else {
             continue;
         };
-        let result = run_share(
+        let result = run_share_with_slot(
             &core,
             ShareArgs {
                 file: job.file,
@@ -739,16 +755,20 @@ pub fn watch_tools(core: Shared) {
     let mut imports = ImportWatch::default();
     let mut count = 0;
     while !core.quitting.load(Ordering::Relaxed) {
-        let prefs = core.studio.prefs.lock().unwrap().clone();
-        imports.scan(&core, prefs.watch_folder.clone());
-        if prefs.recovery_seconds > 0 && core.engine.status().state == "error" {
+        let (watch_folder, recovery_seconds, recovery_mb) = {
+            let prefs = core.studio.prefs.lock().unwrap();
+            (prefs.watch_folder.clone(), prefs.recovery_seconds, prefs.recovery_mb)
+        };
+        imports.scan(&core, watch_folder);
+        if recovery_seconds > 0 && core.engine.status().state == "error" {
             if let Ok(_lock) = core.studio.checkpoint_lock.try_lock() {
                 preserve_previous();
             }
         }
-        if prefs.recovery_seconds > 0 && count % 15 == 0 {
+        if recovery_seconds > 0 && count % 15 == 0 {
             let state = Arc::clone(&core);
             thread::spawn(move || {
+                let prefs = Preferences { recovery_seconds, recovery_mb, ..Preferences::default() };
                 let _ = checkpoint(&state, &prefs);
             });
         }

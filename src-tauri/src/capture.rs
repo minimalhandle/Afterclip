@@ -1,5 +1,5 @@
 use crate::engine::Engine;
-use crate::win32::{active_endpoints_of, clean_title, foreground_game_app, init_com_for_thread, is_self_elevated, window_still_open, FullscreenApp};
+use crate::win32::{AudioRouteWatcher, clean_title, foreground_game_app, init_com_for_thread, is_self_elevated, window_still_open, FullscreenApp};
 use serde::Serialize;
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -90,13 +90,17 @@ impl CaptureManager {
         let me = Arc::clone(&manager);
         thread::spawn(move || {
             init_com_for_thread();
-            let mut watcher = Watcher { game_mix: None, audio_check_in: 0, current: None, candidate: None, deadline: Instant::now(), display_hidden: false, generation: 0, privacy: None, hooked_once: false, gave_up: false, card_since: None, card_reopened: None, blank_since: None, picture_polls: 0 };
+            let mut watcher = Watcher { game_mix: None, audio_routes: None, audio_check_in: 0, current: None, candidate: None, deadline: Instant::now(), display_hidden: false, generation: 0, privacy: None, hooked_once: false, gave_up: false, card_since: None, card_reopened: None, blank_since: None, picture_polls: 0 };
             loop {
                 thread::sleep(POLL);
-                if engine.status().state != "ready" {
+                let status = engine.status();
+                if status.state != "ready" || status.privacy_paused {
+                    if status.state != "ready" { watcher.audio_routes = None; }
                     continue;
                 }
-                match watch() {
+                let mode = watch();
+                if mode != Watch::Games { watcher.audio_routes = None; }
+                match mode {
                     Watch::Games => me.tick(&engine, &mut watcher, &added_games(), &on_change),
                     Watch::Manual => {
                         engine.set_game(None);
@@ -265,10 +269,11 @@ impl CaptureManager {
                 w.privacy = Some(private);
             }
             if engine.game_audio_enabled() {
-                if w.audio_check_in == 0 {
+                if w.audio_check_in == 0 || w.audio_routes.as_ref().is_some_and(AudioRouteWatcher::devices_changed) {
                     w.audio_check_in = AUDIO_CHECK_EVERY;
                     // Follows the game as it's moved between devices, such as dragging it to a mixer channel.
-                    let playing_on = active_endpoints_of(current.pid);
+                    if w.audio_routes.is_none() { w.audio_routes = AudioRouteWatcher::new(); }
+                    let playing_on = w.audio_routes.as_mut().map(|routes| routes.active_for(current.pid)).unwrap_or_default();
                     if !playing_on.is_empty() {
                         let mix = playing_on.iter().any(|e| !engine.mix_records(e));
                         if w.game_mix != Some(mix) && engine.set_game_audio(Some(current), mix).is_ok() {
@@ -277,6 +282,9 @@ impl CaptureManager {
                     }
                 }
                 w.audio_check_in -= 1;
+            } else {
+                w.audio_routes = None;
+                w.audio_check_in = 0;
             }
             let Ok(hooked) = engine.is_app_hooked() else { return };
             let late = Instant::now() > w.deadline;
@@ -298,6 +306,9 @@ impl CaptureManager {
                 s.needs_admin = !hooked && blocked;
                 s.suggest_admin = !hooked && late && !s.elevated && !blocked;
             });
+        } else {
+            w.audio_routes = None;
+            w.audio_check_in = 0;
         }
     }
 }
@@ -305,6 +316,7 @@ impl CaptureManager {
 struct Watcher {
     /// The last mix decision sent to the engine for game audio.
     game_mix: Option<bool>,
+    audio_routes: Option<AudioRouteWatcher>,
     audio_check_in: u32,
     current: Option<FullscreenApp>,
     candidate: Option<isize>,

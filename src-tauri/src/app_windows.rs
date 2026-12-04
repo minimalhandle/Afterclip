@@ -288,11 +288,13 @@ pub(crate) fn tray_icon() -> Image<'static> {
 
 /// The tray's menu. With a capture card chosen, it can switch between the card and this PC.
 pub(crate) fn tray_menu(app: &AppHandle, settings: &Settings) -> tauri::Result<tauri::menu::Menu<tauri::Wry>> {
+    let privacy_paused = app.try_state::<Shared>().is_some_and(|core| core.engine.status().privacy_paused);
     let mut menu = MenuBuilder::new(app)
         .text("show", "Open Afterclip")
         .text("editor", "Open editor")
         .text("clip", "Clip whole buffer")
-        .text("record", "Start / stop recording");
+        .text("record", "Start / stop recording")
+        .text("privacy", if privacy_paused { "Resume capture" } else { "Pause capture for privacy" });
     if !settings.capture_card_device.is_empty() {
         menu = menu.text("card", if settings.records_card() { "Record this PC instead" } else { "Record the capture card" });
     }
@@ -331,6 +333,10 @@ pub(crate) fn create_tray(app: &AppHandle, core: Shared) -> tauri::Result<()> {
             "record" => {
                 let core = Arc::clone(&menu_core);
                 thread::spawn(move || { let _ = core.toggle_record(); });
+            }
+            "privacy" => {
+                let core = Arc::clone(&menu_core);
+                thread::spawn(move || { let _ = change_privacy(&core); });
             }
             "card" => {
                 let core = Arc::clone(&menu_core);

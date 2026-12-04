@@ -123,6 +123,26 @@ fn video_encoder(args: &mut Vec<OsString>) {
     );
 }
 
+pub(crate) fn recover_recording_file(core: &Core, source: &Path) -> Result<PathBuf, String> {
+    let folder = WorkDir::create(core)?;
+    let mut args = Vec::new();
+    push(&mut args, &["-fflags", "+discardcorrupt+genpts", "-i"]);
+    args.push(source.into());
+    push(&mut args, &["-map", "0:v", "-map", "0:a?", "-c", "copy", "-map_metadata", "0", "-map_chapters", "0",
+        "-abort_on", "empty_output_stream", "-movflags", "+faststart", "recovered.mp4"]);
+    ffmpeg(core, &folder, &args).map_err(|error| format!("Couldn't recover this recording: {error}"))?;
+    let output = folder.path("recovered.mp4");
+    if !core.engine.duration(&output).is_ok_and(|duration| duration.is_finite() && duration > 0.0) {
+        return Err("The recording did not contain playable video.".into());
+    }
+    let recordings = core.engine.recordings_dir();
+    fs::create_dir_all(&recordings).map_err(|error| error.to_string())?;
+    let stem = source.file_stem().unwrap_or_default().to_string_lossy();
+    let saved = engine::unique_path(&recordings.join(format!("{}_recovered.mp4", stem.chars().take(90).collect::<String>())));
+    win32::move_without_replace(&output, &saved).map_err(|error| error.to_string())?;
+    Ok(saved)
+}
+
 fn finish(core: &Shared, source: &Path, label: &str, rendered: &Path) -> Result<String, String> {
     let output = publish(core, source, label, rendered)?;
     let _ = core.app.emit("studio-import", 1);
@@ -139,6 +159,52 @@ fn publish(core: &Core, source: &Path, label: &str, rendered: &Path) -> Result<P
     let output = clips.join(format!("{stem}_{label}_{id}.mp4"));
     fs::rename(rendered, &output).map_err(|e| e.to_string())?;
     Ok(output)
+}
+
+/// Splices closed H.264 GOPs with re-encoded boundary frames and one continuous audio encode.
+fn smart_trim(core: &Core, folder: &WorkDir, file: &Path, start: f64, end: f64, tracks: usize) -> Option<PathBuf> {
+    let [middle_start, middle_end, fps] = core.engine.smart_trim_bounds(file, start, end)?;
+    if !fps.is_finite() || !(1.0..=240.0).contains(&fps) { return None; }
+    let first_frame = (start * fps - 1e-6).ceil();
+    let end_frame = (end * fps - 1e-6).ceil();
+    let left_frames = (middle_start * fps).round() - first_frame;
+    let right_frames = end_frame - (middle_end * fps).round();
+    if left_frames < 1.0 || right_frames < 1.0 { return None; }
+    let start = first_frame / fps;
+    let duration = (end_frame - first_frame) / fps;
+    let timing = |value: f64| format!("{value:.9}");
+    for (name, from, frames) in [("first.ts", start, left_frames), ("last.ts", middle_end, right_frames)] {
+        let mut args = Vec::new();
+        push(&mut args, &["-xerror", "-ss", &timing(from), "-i"]);
+        args.push(file.into());
+        push(&mut args, &["-map", "0:v:0", "-frames:v", &frames.to_string(), "-an"]);
+        video_encoder(&mut args);
+        push(&mut args, &["-bf", "0", "-x264-params", "repeat-headers=1:sps-id=31", "-f", "mpegts", name]);
+        ffmpeg(core, folder, &args).ok()?;
+    }
+    let middle_duration = middle_end - middle_start;
+    let mut args = Vec::new();
+    push(&mut args, &["-xerror", "-ss", &timing(middle_start), "-i"]);
+    args.push(file.into());
+    push(&mut args, &["-t", &timing(middle_duration), "-map", "0:v:0", "-c:v", "copy", "-an",
+        "-bsf:v", "h264_mp4toannexb", "-f", "mpegts", "middle.ts"]);
+    ffmpeg(core, folder, &args).ok()?;
+    let pieces = format!("ffconcat version 1.0\nfile first.ts\nduration {}\nfile middle.ts\nduration {}\nfile last.ts\n",
+        timing(left_frames / fps), timing(middle_duration));
+    fs::write(folder.path("smart.ffconcat"), pieces).ok()?;
+    let mut args = Vec::new();
+    push(&mut args, &["-xerror", "-f", "concat", "-safe", "1", "-i", "smart.ffconcat", "-ss", &timing(start), "-i"]);
+    args.push(file.into());
+    push(&mut args, &["-map", "0:v:0", "-map", "1:a?", "-map_chapters", "-1", "-c:v", "copy", "-tag:v", "avc3",
+        "-c:a", "aac", "-b:a", "192k", "-t", &timing(duration)]);
+    for track in 0..tracks {
+        push(&mut args, &[&format!("-map_metadata:s:a:{track}"), &format!("1:s:a:{track}")]);
+    }
+    push(&mut args, &["-abort_on", "empty_output_stream", "-movflags", "+faststart", "smart.mp4"]);
+    ffmpeg(core, folder, &args).ok()?;
+    let output = folder.path("smart.mp4");
+    let actual = core.engine.duration(&output).ok()?;
+    ((actual - duration).abs() < 2.0 / fps + 0.025).then_some(output)
 }
 
 /// Re-encodes video so the first frame can be chosen independently of keyframes. Each audio track keeps its
@@ -169,6 +235,19 @@ pub(crate) fn precise_with_effects(
         (gain > 0.0).then_some((track, gain))
     }).collect();
     let folder = WorkDir::create(core)?;
+    if let [(file, start, end)] = segments {
+        let end = if *end < 0.0 { first_duration } else { end.min(first_duration) };
+        if !hdr && start.is_finite() && *start >= 0.0 && end.is_finite() && end > *start
+            && gains.iter().all(|gain| *gain == 1.0) && effects.iter().all(|effect| *effect == (1.0, 0.0)) {
+            if let Some(output) = smart_trim(core, &folder, file, *start, end, tracks) {
+                if let Some(destination) = destination {
+                    fs::rename(output, &destination).map_err(|error| error.to_string())?;
+                    return Ok(destination);
+                }
+                return publish(core, first, "precise", &output);
+            }
+        }
+    }
     let mut args = Vec::new();
     let mut filters = String::new();
     let mut inputs = String::new();
@@ -223,6 +302,7 @@ pub(crate) fn precise_with_effects(
 
 #[tauri::command(async)]
 pub fn export_webcam(core: tauri::State<Shared>, payload: String) -> Result<String, String> {
+    let _slot = heavy_work::enter(true);
     let path = own_media(&core, &payload)?;
     if core.engine.video_track_count(&path)? < 2 { return Err("This recording has no separate webcam track.".into()); }
     let _job = core.analysis_lock.try_lock().map_err(|_| "Another export or analysis is running.")?;
@@ -262,6 +342,7 @@ fn interval(from: f64, to: f64, start: f64, end: f64) -> Result<(f64, f64), Stri
 
 #[tauri::command(async)]
 pub fn render_clip(core: tauri::State<Shared>, payload: Export) -> Result<String, String> {
+    let _slot = heavy_work::enter(true);
     let _job = core
         .analysis_lock
         .try_lock()
@@ -347,6 +428,7 @@ pub fn render_clip(core: tauri::State<Shared>, payload: Export) -> Result<String
 
 #[tauri::command(async)]
 pub fn export_angles(core: tauri::State<Shared>, payload: AngleExport) -> Result<String, String> {
+    let _slot = heavy_work::enter(true);
     let _job = core
         .analysis_lock
         .try_lock()

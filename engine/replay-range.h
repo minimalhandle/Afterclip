@@ -1,6 +1,6 @@
 #pragma once
 
-// Retains references to the encoder packets already held by libobs. Only the selected GOPs are written.
+// The replay output retains one reference per encoded packet. Only the selected GOPs are written.
 class ReplayRange {
 	struct Packet {
 		encoder_packet value{};
@@ -15,6 +15,7 @@ class ReplayRange {
 	uint64_t maxBytes = 0;
 	uint64_t bytes = 0;
 	size_t keyframes = 0;
+	bool frozen = false;
 
 	static bool keyframe(const encoder_packet &packet) { return packet.type == OBS_ENCODER_VIDEO && packet.keyframe; }
 	static int64_t micros(int64_t value, AVRational base) { return av_rescale_q(value, base, {1, AV_TIME_BASE}); }
@@ -22,7 +23,7 @@ class ReplayRange {
 	void push(const encoder_packet &packet)
 	{
 		std::lock_guard<std::mutex> lock(mutex);
-		if (!keyframes && !keyframe(packet))
+		if (frozen || (!keyframes && !keyframe(packet)))
 			return;
 		buffered.emplace_back(packet);
 		bytes += packet.size;
@@ -80,6 +81,16 @@ class ReplayRange {
 	}
 
 public:
+	void freeze(bool on)
+	{
+		std::lock_guard<std::mutex> lock(mutex);
+		if (frozen && !on) {
+			buffered.clear();
+			bytes = keyframes = 0;
+		}
+		frozen = on;
+	}
+
 	void configure(int64_t seconds, int64_t megabytes)
 	{
 		std::lock_guard<std::mutex> lock(mutex);
@@ -94,7 +105,7 @@ public:
 		bytes = keyframes = 0;
 	}
 
-	static void packetCallback(obs_output_t *, encoder_packet *packet, encoder_packet_time *, void *owner)
+	static void packetCallback(void *owner, encoder_packet *packet)
 	{
 		if (packet)
 			static_cast<ReplayRange *>(owner)->push(*packet);

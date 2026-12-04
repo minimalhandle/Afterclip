@@ -117,6 +117,8 @@ function renderStatus() {
   rec.disabled = status.state !== 'ready' && !status.waitingForGame;
   $('record-pause').hidden = !status.recording || !status.canPauseRecording;
   $('record-pause').textContent = status.recordingPaused ? 'Resume' : 'Pause';
+  $('privacy-pause').textContent = status.privacyPaused ? 'Resume capture' : 'Privacy pause';
+  $('privacy-pause').setAttribute('aria-pressed', String(!!status.privacyPaused));
   renderCaptureSource();
   $('manual-apply').disabled = !!status.recording;
   $('capture-preset-load').disabled = status.recording || !$('capture-preset').value;
@@ -197,8 +199,8 @@ function renderBuffer() {
   $('buffer-time').textContent = clockLabel(filled);
   $('buffer-note').classList.toggle('warn', !!frameProblem);
   $('buffer-note').title = frameProblem;
-  $('buffer-note').textContent = frameProblem ? 'Losing frames'
-    : !status.buffering ? (status.waitingForGame ? 'Off until a game opens' : status.waitingForSignal ? 'Paused until the card has a picture' : 'Not buffering')
+  $('buffer-note').textContent = status.privacyPaused ? 'Privacy paused · picture and sound blocked' : frameProblem ? 'Losing frames'
+    : !status.buffering ? (status.recordingOnly ? 'Replay paused while recording' : status.waitingForGame ? 'Off until a game opens' : status.waitingForSignal ? 'Paused until the card has a picture' : 'Not buffering')
     : wanted >= buffer ? 'Whole buffer selected'
       : kept < wanted ? `Filling to ${lengthLabel(wanted)}`
         : `Last ${lengthLabel(wanted)} selected`;
@@ -463,7 +465,8 @@ function setLibrary(open) {
   $('view-all').hidden = open;
   $('open-editor').hidden = !open;
   $('library-tools').hidden = !open;
-  if (!open) $('library-page').hidden = true;
+  if (open) loadSessionHistory();
+  else $('library-page').hidden = true;
   return loadMedia(0);
 }
 
@@ -521,6 +524,21 @@ function reviewSession() {
   $('library-favourites').setAttribute('aria-pressed', 'false');
   setLibrary(true);
 }
+
+let pastSessions = [];
+async function loadSessionHistory() {
+  const history = await api.invoke('session-history').catch(() => []);
+  pastSessions = history;
+  const select = $('session-history');
+  select.replaceChildren(new Option('Session history', ''), ...history.map((session, index) =>
+    new Option(`${session.name} · ${new Date(session.startMs).toLocaleString()}`, String(index))));
+}
+
+$('session-history').onchange = (event) => {
+  sessionFilter = event.target.value === '' ? null : pastSessions[Number(event.target.value)];
+  event.target.value = '';
+  loadMedia(0);
+};
 
 function mediaFilters() {
   if (!libraryOpen) return { kind };
@@ -1296,6 +1314,7 @@ let lastStats = null;
 
 /** Meters and stats run only while on screen, so they cost nothing during play. */
 function updateLiveViews() {
+  updateGamePickerPolling();
   const visible = !document.hidden && document.hasFocus();
   const cardMeter = currentPane === 'video' && $('captureCard').checked;
   const metersWanted = visible && (currentPane === 'audio' || cardMeter) && !$('settings').hidden;
@@ -1424,14 +1443,16 @@ async function renderEstimate() {
   // The card has its own quality, so the memory it needs follows that while it's on.
   const useCard = $('captureCard').checked && !settings?.recordThisPc && $('captureCardDevice').value;
   const bitrateKbps = Number($(useCard ? 'cardBitrateKbps' : 'bitrateKbps').value);
-  const mb = await api.invoke('estimate', { bufferSeconds: seconds, bitrateKbps });
+  const budget = Math.max(0, Number($('replayRamMb').value));
+  const estimated = await api.invoke('estimate', { bufferSeconds: seconds, bitrateKbps });
+  const mb = budget ? Math.min(estimated, budget) : estimated;
   const size = (n) => (n >= 1024 ? `${(n / 1024).toFixed(1)} GB` : `${n} MB`);
   const note = $('estimate');
   if ($('diskBuffer').checked) {
     // Only the last 40 seconds stay in memory. The rest is on disk, plus up to one file being written.
     const ramMb = await api.invoke('estimate', { bufferSeconds: Math.min(seconds, 40), bitrateKbps });
     const diskMb = await api.invoke('estimate', { bufferSeconds: seconds + 60, bitrateKbps });
-    note.textContent = `Uses about ${size(ramMb)} of memory and up to ${size(diskMb)} on your save drive at this quality and length.`;
+    note.textContent = `Uses about ${size(budget ? Math.min(ramMb, budget) : ramMb)} of memory and up to ${size(diskMb)} on your save drive at this quality and length.`;
     note.classList.remove('warn');
     return;
   }
@@ -1439,6 +1460,10 @@ async function renderEstimate() {
   // A quarter of this PC's memory, or a fixed size when that can't be read.
   const large = installedMb ? mb >= installedMb * LARGE_BUFFER_SHARE : mb >= LARGE_BUFFER_MB;
   note.textContent = `Uses about ${size(mb)} of memory at this quality and length.`;
+  if (budget && budget < estimated) {
+    const fitsSeconds = Math.floor(budget * 8192 / (bitrateKbps + 320));
+    note.textContent += ` Your budget holds about ${lengthLabel(fitsSeconds)} at this bitrate.`;
+  }
   if (large && installedMb) {
     note.textContent += ` That's over a quarter of this PC's ${size(installedMb)}, so games may slow down. Shorten the buffer, lower the quality, or turn on Keep the buffer on disk.`;
   }
@@ -1769,7 +1794,18 @@ async function renderGamePicker() {
     ...pickerGroup('Other open apps', apps.filter((a) => !a.game)),
   ] : [empty]));
 }
-setInterval(() => { if (!document.hidden) renderGamePicker(); }, 3000);
+let gamePickerTimer = null;
+
+function updateGamePickerPolling() {
+  const wanted = currentPane === 'games' && !$('settings').hidden && !document.hidden && document.hasFocus();
+  if (wanted && !gamePickerTimer) {
+    gamePickerTimer = setInterval(renderGamePicker, 3000);
+    renderGamePicker();
+  } else if (!wanted && gamePickerTimer) {
+    clearInterval(gamePickerTimer);
+    gamePickerTimer = null;
+  }
+}
 
 function profileSelect(label, value, options, onChange) {
   const row = document.createElement('div');
@@ -1957,6 +1993,7 @@ function fillForm() {
   const minutes = +(settings.bufferSeconds / 60).toFixed(2);
   ensureOption($('bufferMinutes'), minutes, `Custom (${settings.bufferSeconds} seconds)`);
   $('bufferMinutes').value = minutes;
+  $('replayRamMb').value = settings.replayRamMb;
   for (const k of SWITCHES) $(k).checked = settings[k];
   // Not in SWITCHES: it stays unanswered (null) until someone chooses.
   $('usagePing').checked = settings.usagePing === true;
@@ -1972,10 +2009,12 @@ function fillForm() {
   renderCamera();
   renderCard();
   renderCapturePresets();
+  renderAudioPresets();
   fillManualTarget();
   bindHotkey($('starClipHotkey'), () => settings.starClipHotkey, (v) => { settings.starClipHotkey = v; scheduleSave(); });
   bindHotkey($('recordHotkey'), () => settings.recordHotkey, (v) => { settings.recordHotkey = v; scheduleSave(); });
   bindHotkey($('replayHotkey'), () => settings.replayHotkey, (v) => { settings.replayHotkey = v; scheduleSave(); });
+  bindHotkey($('privacyHotkey'), () => settings.privacyHotkey, (v) => { settings.privacyHotkey = v; scheduleSave(); });
   bindHotkey($('micHotkey'), () => settings.micHotkey, (v) => { settings.micHotkey = v; scheduleSave(); });
   bindHotkey($('markerHotkey'), () => settings.markerHotkey, (v) => { settings.markerHotkey = v; scheduleSave(); });
   bindHotkey($('screenshotHotkey'), () => settings.screenshotHotkey, (v) => { settings.screenshotHotkey = v; scheduleSave(); });
@@ -1987,7 +2026,7 @@ function fillForm() {
 
 const SWITCHES = ['gameAudio', 'gameAudioOwnTrack', 'runAsAdmin', 'toastEnabled', 'beepEnabled', 'launchOnStartup', 'startMinimized', 'closeToTray', 'autoUpdate',
   'bufferOnlyInGames', 'cameraEnabled', 'verticalFaceCam', 'pushToTalk', 'gameFolders', 'remoteStreamDeck', 'verticalMode', 'evenAudio', 'autoClip', 'keepTagged',
-  'diskBuffer', 'freeMemoryInGames', 'hdrCapture', 'weeklyReel', 'captureCard', 'extendOnDoublePress', 'isolatedWebcam', 'pauseableRecording'];
+  'diskBuffer', 'freeMemoryInGames', 'hdrCapture', 'weeklyReel', 'captureCard', 'extendOnDoublePress', 'isolatedWebcam', 'pauseableRecording', 'recordingOnly'];
 const TYPING_DELAY_MS = 1000; // Long enough to finish typing, because a restart clears the buffer.
 const NOTE_DEFAULT = 'Changes save automatically.';
 let saveTimer = null;
@@ -2045,6 +2084,7 @@ function readForm() {
   for (const k of ['toastCorner', 'autoClipSource']) settings[k] = $(k).value;
   for (const k of ['autoClipSeconds', 'autoClipLevelDb']) settings[k] = Number($(k).value);
   settings.bufferSeconds = Math.round(Number($('bufferMinutes').value) * 60);
+  settings.replayRamMb = Math.trunc(Number($('replayRamMb').value));
   for (const k of SWITCHES) settings[k] = $(k).checked;
   for (const k of ['quality', 'resolution', 'frameRate', 'codec', 'encoderPreset', 'encoder', 'cameraCorner']) settings[k] = $(k).value;
   for (const k of ['clipAfterSeconds', 'cameraSize', 'lowSpaceWarnGb']) settings[k] = Number($(k).value);
@@ -2102,7 +2142,6 @@ function showPane(id) {
   $('crumb-now').hidden = !id;
   $('crumb-now').textContent = SECTIONS.find(([s]) => s === id)?.[1] ?? '';
   if (id === 'audio') loadAudioChoices();
-  if (id === 'games') renderGamePicker();
   if (id === 'controls') fillController();
   if (id === 'video') { loadCameraChoices(); loadCardChoices(); loadManualTargets(); }
   updateLiveViews();
@@ -2120,6 +2159,8 @@ function showView(name) {
   if (inSettings) {
     showPane(null);
     loadAudioChoices();
+  } else {
+    updateLiveViews();
   }
 }
 
@@ -2285,6 +2326,45 @@ $('go-back').onclick = () => {
 };
 // The panel closes when it loses focus, so anything still waiting to save goes now.
 window.addEventListener('blur', () => { if (saveTimer) saveNow(); updateLiveViews(); });
+$('replayRamMb').onchange = () => { renderEstimate(); scheduleSave(); };
+$('recordingOnly').onchange = () => scheduleSave();
+
+function renderAudioPresets(selected = $('audio-preset').value) {
+  const select = $('audio-preset');
+  select.replaceChildren(new Option('Choose an audio preset', ''), ...settings.audioPresets.map(({ name }) => new Option(name, name)));
+  select.value = settings.audioPresets.some(({ name }) => name === selected) ? selected : '';
+  $('audio-preset-apply').disabled = $('audio-preset-remove').disabled = !select.value;
+}
+
+$('audio-preset').onchange = () => renderAudioPresets();
+$('audio-preset-save').onclick = () => {
+  const name = $('audio-preset-name').value.trim();
+  if (!name) return showSettingsError('Enter a name for the audio preset.');
+  const index = settings.audioPresets.findIndex((preset) => preset.name.toLowerCase() === name.toLowerCase());
+  if (index < 0 && settings.audioPresets.length >= 24) return showSettingsError('Remove an audio preset before adding another.');
+  const preset = { name, sources: structuredClone(settings.audioSources), gameAudio: $('gameAudio').checked,
+    gameAudioOwnTrack: $('gameAudioOwnTrack').checked, gameAudioVolume: settings.gameAudioVolume, pushToTalk: $('pushToTalk').checked };
+  settings.audioPresets.splice(index < 0 ? settings.audioPresets.length : index, index < 0 ? 0 : 1, preset);
+  $('audio-preset-name').value = '';
+  renderAudioPresets(name);
+  scheduleSave();
+};
+$('audio-preset-apply').onclick = () => {
+  const preset = settings.audioPresets.find(({ name }) => name === $('audio-preset').value);
+  if (!preset) return;
+  if (status.recording) return showSettingsError('Stop recording before switching audio presets.');
+  settings.audioSources = structuredClone(preset.sources);
+  settings.gameAudioVolume = preset.gameAudioVolume;
+  for (const key of ['gameAudio', 'gameAudioOwnTrack', 'pushToTalk']) $(key).checked = settings[key] = preset[key];
+  $('game-level').replaceChildren(levelControl(-1, preset.gameAudioVolume, (value) => { settings.gameAudioVolume = value; }));
+  renderAudio();
+  scheduleSave();
+};
+$('audio-preset-remove').onclick = () => {
+  settings.audioPresets = settings.audioPresets.filter(({ name }) => name !== $('audio-preset').value);
+  renderAudioPresets('');
+  scheduleSave();
+};
 $('mic').onclick = () => api.invoke('toggle-mic').catch(() => undefined);
 $('clean-mic').onclick = () => api.invoke('toggle-clean-mic').catch(() => undefined);
 $('cleanMicSwitch').onchange = () => api.invoke('toggle-clean-mic').catch(() => renderStatus());
@@ -2379,6 +2459,7 @@ $('runAsAdmin').onchange = async () => {
 $('save-clip').onclick = () => api.invoke('clip', chosenLength).catch(() => undefined);
 $('record').onclick = () => api.invoke('toggle-record').catch(() => undefined);
 $('record-pause').onclick = () => api.invoke('pause-recording').catch((error) => showBanner(errorText(error), 'bad'));
+$('privacy-pause').onclick = () => api.invoke('toggle-privacy').catch((error) => showBanner(errorText(error), 'bad'));
 for (const id of ['isolatedWebcam', 'pauseableRecording']) $(id).onchange = () => scheduleSave();
 $('instant-replay').onclick = () => api.invoke('show-replay').catch((error) => showBanner(errorText(error), 'bad'));
 $('switch-replay').onchange = renderCaptureSource;

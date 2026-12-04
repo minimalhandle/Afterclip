@@ -20,7 +20,6 @@ pub const PREVIEW_FRAMES: u32 = 10;
 
 const BELOW_NORMAL_PRIORITY_CLASS: u32 = 0x0000_4000;
 const RPC_TIMEOUT: Duration = Duration::from_secs(60);
-const SAVE_TIMEOUT: Duration = Duration::from_secs(60);
 const START_TIMEOUT: Duration = Duration::from_secs(30);
 const STOP_TIMEOUT: Duration = Duration::from_secs(12);
 /// With the buffer on disk, RAM keeps only this much, so short clips still save straight from memory.
@@ -31,8 +30,6 @@ const DISK_START_TIMEOUT: Duration = Duration::from_secs(5);
 const DISK_SPLIT_TIMEOUT: Duration = Duration::from_secs(5);
 /// A finished file can take a moment to be readable, while the muxer writes its index.
 const DISK_READABLE_TRIES: u32 = 50;
-/// A file the RAM buffer saved can't be renamed above this, so a full-buffer clip is copied to name its tracks.
-const NAME_TRACKS_UP_TO_BYTES: u64 = 4_000_000_000;
 
 /// One finished file of the buffer on disk, oldest first. `overlap` is how much of its end the next file
 /// also has, which only happens to the RAM buffer saved when memory ran low.
@@ -40,6 +37,14 @@ const NAME_TRACKS_UP_TO_BYTES: u64 = 4_000_000_000;
 struct DiskSegment {
     path: PathBuf,
     overlap: f64,
+    ended: Instant,
+    duration: Arc<OnceLock<f64>>,
+}
+
+impl DiskSegment {
+    fn new(path: PathBuf, overlap: f64, ended: Instant) -> Self {
+        Self { path, overlap, ended, duration: Arc::new(OnceLock::new()) }
+    }
 }
 
 #[derive(Default)]
@@ -63,6 +68,10 @@ pub struct EngineStatus {
     #[serde(rename = "bufferingSince", skip_serializing_if = "Option::is_none")]
     pub buffering_since: Option<u128>,
     pub recording: bool,
+    #[serde(rename = "recordingOnly")]
+    pub recording_only: bool,
+    #[serde(rename = "privacyPaused")]
+    pub privacy_paused: bool,
     #[serde(rename = "recordingPaused")]
     pub recording_paused: bool,
     #[serde(rename = "canPauseRecording")]
@@ -127,9 +136,10 @@ pub struct Engine {
     status: Mutex<EngineStatus>,
     running: Mutex<Option<Running>>,
     pending: Mutex<HashMap<u64, Sender<Result<Value, String>>>>,
-    saved: Mutex<Option<Sender<String>>>,
     clip_lock: Mutex<()>,
     recording_file: Mutex<Option<PathBuf>>,
+    pub(crate) recording_journal: crate::recording_recovery::Journal,
+    record_control: Mutex<()>,
     game: Mutex<Option<String>>,
     encoder_in_use: Mutex<Option<String>>,
     /// Capture started on Windows' software renderer, which happens while a graphics driver is being installed.
@@ -149,15 +159,16 @@ pub struct Engine {
 impl Engine {
     pub fn new(home: PathBuf, root: PathBuf, settings: Settings, on_event: Box<dyn Fn(EngineEvent) + Send + Sync>) -> Arc<Self> {
         Arc::new(Engine {
+            recording_journal: crate::recording_recovery::Journal::load(home.join("recording-recovery.json")),
             home,
             root,
             settings: Mutex::new(settings),
-            status: Mutex::new(EngineStatus { state: "stopped", message: None, buffering: false, buffering_since: None, recording: false, recording_paused: false, can_pause_recording: false, waiting_for_game: false, waiting_for_signal: false, buffer_on_disk: false, hdr: false, missing_audio: Vec::new() }),
+            status: Mutex::new(EngineStatus { state: "stopped", message: None, buffering: false, buffering_since: None, recording: false, recording_only: false, privacy_paused: false, recording_paused: false, can_pause_recording: false, waiting_for_game: false, waiting_for_signal: false, buffer_on_disk: false, hdr: false, missing_audio: Vec::new() }),
             running: Mutex::new(None),
             pending: Mutex::new(HashMap::new()),
-            saved: Mutex::new(None),
             clip_lock: Mutex::new(()),
             recording_file: Mutex::new(None),
+            record_control: Mutex::new(()),
             game: Mutex::new(None),
             encoder_in_use: Mutex::new(None),
             software_gpu: AtomicBool::new(false),
@@ -286,6 +297,7 @@ impl Engine {
                 });
                 if !active {
                     if let Some(file) = self.recording_file.lock().unwrap().take() {
+                        if code == 0 { self.note_recording_files(Some(&file), None); }
                         if file.exists() {
                             (self.on_event)(EngineEvent::RecordingSaved(file.to_string_lossy().into_owned()));
                         }
@@ -298,15 +310,12 @@ impl Engine {
             // A long recording moved on to its next file, so the last one is finished.
             Some("recordFile") => {
                 if let Some(next) = m["path"].as_str() {
-                    let finished = self.recording_file.lock().unwrap().replace(PathBuf::from(next.replace('/', "\\")));
+                    let next = PathBuf::from(next.replace('/', "\\"));
+                    let finished = self.recording_file.lock().unwrap().replace(next.clone());
+                    self.note_recording_files(finished.as_deref(), Some(&next));
                     if let Some(file) = finished {
                         (self.on_event)(EngineEvent::RecordingSaved(file.to_string_lossy().into_owned()));
                     }
-                }
-            }
-            Some("saved") => {
-                if let (Some(path), Some(tx)) = (m["path"].as_str(), self.saved.lock().unwrap().as_ref()) {
-                    let _ = tx.send(path.to_string());
                 }
             }
             Some("disk") => {
@@ -329,7 +338,7 @@ impl Engine {
                     let waiting = {
                         let mut disk = self.disk.lock().unwrap();
                         if let Some(done) = disk.current.replace(next.clone()) {
-                            disk.finished.push(DiskSegment { path: done, overlap: 0.0 });
+                            disk.finished.push(DiskSegment::new(done, 0.0, Instant::now()));
                         }
                         disk.next_file.take()
                     };
@@ -364,11 +373,13 @@ impl Engine {
         }
         self.pending.lock().unwrap().clear();
         if !self.stopping.load(Ordering::SeqCst) {
+            self.recording_file.lock().unwrap().take();
             self.update(|s| {
                 s.state = "error";
                 s.message = Some("Capture engine exited unexpectedly".into());
                 s.buffering = false;
                 s.recording = false;
+                s.recording_only = false;
                 s.recording_paused = false;
                 s.can_pause_recording = false;
             });
@@ -422,6 +433,7 @@ impl Engine {
             status.message = Some("Starting capture".into());
             status.buffering = false;
             status.recording = false;
+            status.recording_only = false;
             status.recording_paused = false;
             status.can_pause_recording = false;
             status.waiting_for_game = false;
@@ -488,7 +500,8 @@ impl Engine {
             "fps": s.fps,
             "bitrateKbps": s.bitrate_kbps,
             "bufferSeconds": ram_seconds,
-            "bufferMaxMb": buffer_max_mb(ram_seconds, s.bitrate_kbps),
+            "privacyPaused": self.status().privacy_paused,
+            "bufferMaxMb": buffer_max_mb(ram_seconds, s.bitrate_kbps, s.replay_ram_mb),
             "stagingDir": self.staging_dir(),
             "encoder": s.encoder,
             // HDR is 10-bit, and H.264 can't be, so it uses HEVC.
@@ -564,8 +577,11 @@ impl Engine {
 
     /// Restarts the RAM buffer at a new length. What it held is lost, so it must be saved or on disk first.
     fn resize_ram(&self, seconds: i64) -> Result<(), String> {
-        let bitrate = self.settings.lock().unwrap().bitrate_kbps;
-        self.rpc("replayWindow", json!({ "bufferSeconds": seconds, "bufferMaxMb": buffer_max_mb(seconds, bitrate) }))?;
+        let cap = {
+            let settings = self.settings.lock().unwrap();
+            buffer_max_mb(seconds, settings.bitrate_kbps, settings.replay_ram_mb)
+        };
+        self.rpc("replayWindow", json!({ "bufferSeconds": seconds, "bufferMaxMb": cap }))?;
         *self.ram.lock().unwrap() = (Instant::now(), seconds);
         Ok(())
     }
@@ -576,15 +592,9 @@ impl Engine {
         // Never while a clip is saving, which may be joining these files. The next file change tries again.
         let Ok(_no_clip_saving) = self.clip_lock.try_lock() else { return };
         let keep = Duration::from_secs((self.settings.lock().unwrap().buffer_seconds + 10).max(0) as u64);
-        let now = std::time::SystemTime::now();
         let mut disk = self.disk.lock().unwrap();
         disk.finished.retain(|segment| {
-            let ended = fs::metadata(&segment.path).and_then(|m| m.modified()).unwrap_or(now);
-            let stale = now.duration_since(ended).unwrap_or_default() > keep;
-            if stale {
-                let _ = fs::remove_file(&segment.path);
-            }
-            !stale && segment.path.exists()
+            segment.ended.elapsed() <= keep || fs::remove_file(&segment.path).is_err_and(|error| error.kind() != std::io::ErrorKind::NotFound)
         });
     }
 
@@ -613,18 +623,14 @@ impl Engine {
         thread::sleep(Duration::from_millis(1500));
         let disk_since = self.disk.lock().unwrap().started_at.unwrap_or_else(Instant::now);
         let asked_at = Instant::now();
-        let saved = match self.save_replay() {
-            Ok(path) => PathBuf::from(path),
-            Err(e) => {
-                let _ = self.rpc("diskStop", json!({}));
-                return Err(e);
-            }
-        };
+        let rescued = unique_path(&self.disk_dir().join(format!("Earlier {}.mp4", timestamp())));
+        if let Err(error) = self.save_range(&rescued, 0) {
+            let _ = self.rpc("diskStop", json!({}));
+            return Err(error);
+        }
         // The end of the saved RAM buffer is also at the start of the disk's first file.
         let overlap = asked_at.duration_since(disk_since).as_secs_f64().min(since.elapsed().as_secs_f64());
-        let rescued = unique_path(&self.disk_dir().join(format!("Earlier {}.mp4", timestamp())));
-        move_file(&saved, &rescued)?;
-        self.disk.lock().unwrap().finished.insert(0, DiskSegment { path: rescued, overlap });
+        self.disk.lock().unwrap().finished.insert(0, DiskSegment::new(rescued, overlap, asked_at));
         self.resize_ram(RAM_WINDOW_SECONDS)
     }
 
@@ -640,7 +646,7 @@ impl Engine {
         let Some(last) = segments.last() else { return Ok(None) };
         // The muxer finishes the file in its own process, so its index can arrive a moment later.
         for _ in 0..DISK_READABLE_TRIES {
-            if self.duration(&last.path).is_ok() {
+            if self.disk_segment_duration(last).is_some() {
                 break;
             }
             thread::sleep(Duration::from_millis(100));
@@ -650,7 +656,7 @@ impl Engine {
         let mut chosen: Vec<(PathBuf, f64)> = Vec::new();
         let mut total = 0.0;
         for segment in segments.iter().rev() {
-            let Ok(length) = self.duration(&segment.path) else { continue };
+            let Some(length) = self.disk_segment_duration(segment) else { continue };
             let usable = length - segment.overlap;
             if usable <= 0.1 {
                 continue;
@@ -677,6 +683,13 @@ impl Engine {
         let refs: Vec<&std::ffi::OsStr> = args.iter().map(|a| a.as_os_str()).collect();
         self.media(&refs, false).inspect_err(|_| { let _ = fs::remove_file(file); })?;
         Ok(Some(()))
+    }
+
+    fn disk_segment_duration(&self, segment: &DiskSegment) -> Option<f64> {
+        if let Some(&seconds) = segment.duration.get() { return Some(seconds); }
+        let seconds = self.duration(&segment.path).ok().filter(|value| value.is_finite() && *value > 0.0)?;
+        let _ = segment.duration.set(seconds);
+        Some(seconds)
     }
 
     /// The --names option, which names a clip's audio tracks after its sources.
@@ -709,6 +722,7 @@ impl Engine {
             s.message = None;
             s.buffering = false;
             s.recording = false;
+            s.recording_only = false;
             s.recording_paused = false;
             s.can_pause_recording = false;
             s.buffer_on_disk = false;
@@ -756,36 +770,23 @@ impl Engine {
 
         // RAM saves at once, so it's used whenever it holds enough. Anything longer comes from the disk.
         let (ram_since, ram_seconds) = *self.ram.lock().unwrap();
-        let ram_holds = ram_since.elapsed().as_secs_f64().min(ram_seconds as f64);
-        let from_disk = self.buffer_on_disk() && (seconds <= 0 || seconds as f64 > ram_holds - 1.0);
+        let estimated_ram = {
+            let settings = self.settings.lock().unwrap();
+            if settings.replay_ram_mb > 0 {
+                (settings.replay_ram_mb * 8192 / (settings.bitrate_kbps + 320)).min(ram_seconds)
+            } else { ram_seconds }
+        };
+        let ram_holds = ram_since.elapsed().as_secs_f64().min(estimated_ram as f64);
+        let privacy = self.status().privacy_paused;
+        let from_disk = !privacy && self.buffer_on_disk() && (seconds <= 0 || seconds as f64 > ram_holds - 1.0);
         let saved_from_disk = from_disk && self.clip_from_disk(seconds, &file)?.is_some();
-        let saved_directly = if !saved_from_disk {
+        if !saved_from_disk {
             let temporary = self.scratch_file("direct-replay.mp4")?;
-            let written = self.save_range(&temporary, seconds).is_ok();
-            if written {
-                let moved = crate::win32::move_without_replace(&temporary, &file);
-                if moved.is_err() { let _ = fs::remove_file(&temporary); }
-                moved.map_err(|error| format!("Could not publish the replay: {error}"))?;
-            }
-            written
-        } else { false };
-        if !saved_from_disk && !saved_directly {
-            let replay = PathBuf::from(self.save_replay()?);
-            let available = self.duration(&replay)?;
-            let small = fs::metadata(&replay).is_ok_and(|m| m.len() <= NAME_TRACKS_UP_TO_BYTES);
-            if (seconds > 0 && (seconds as f64) < available) || small {
-                // Copying names the audio tracks too. A whole buffer this large is moved as it is instead, to save time.
-                let keep = if seconds > 0 { seconds as f64 } else { available + 10.0 }.to_string();
-                let names = self.names_arg();
-                let trimmed = self.media(&["trim".as_ref(), replay.as_os_str(), file.as_os_str(), keep.as_ref(), names.as_ref()], false);
-                match trimmed {
-                    Ok(_) => { let _ = fs::remove_file(&replay); }
-                    Err(e) if seconds > 0 => { let _ = fs::remove_file(&file); return Err(e); }
-                    Err(_) => { let _ = fs::remove_file(&file); move_file(&replay, &file)?; }
-                }
-            } else {
-                move_file(&replay, &file)?;
-            }
+            self.save_range(&temporary, seconds)?;
+            crate::win32::move_without_replace(&temporary, &file).map_err(|error| {
+                let _ = fs::remove_file(&temporary);
+                format!("Could not publish the replay: {error}")
+            })?;
         }
         Ok(ClipResult {
             actual_seconds: self.duration(&file)?,
@@ -918,7 +919,9 @@ impl Engine {
 
     /// Saves what's being captured right now as a PNG. The engine hands over a raw frame, and converting it runs in the background.
     pub fn screenshot(&self) -> Result<PathBuf, String> {
-        if !self.status().buffering {
+        let status = self.status();
+        if status.privacy_paused { return Err("Resume capture before taking a screenshot.".into()); }
+        if !status.buffering && !status.recording {
             return Err("Capture is not running".into());
         }
         let stamp = timestamp();
@@ -1081,31 +1084,38 @@ impl Engine {
     /// Pauses the buffer, in RAM and on disk, while the sources keep running, or starts it again. A capture card
     /// with no signal costs no encoding this way, and its picture is still watched for. What the buffer held is lost.
     pub fn set_buffer_paused(&self, paused: bool) -> Result<(), String> {
+        self.change_buffer_pause(paused, false)
+    }
+
+    fn change_buffer_pause(&self, paused: bool, recording_only: bool) -> Result<(), String> {
         // Never in the middle of saving a clip, which reads the buffer.
         let _one_at_a_time = self.clip_lock.lock().unwrap();
         let status = self.status();
-        if paused == status.waiting_for_signal || status.state != "ready" {
+        let already_paused = if recording_only { status.recording_only } else { status.waiting_for_signal };
+        if paused == already_paused || status.state != "ready" || (!recording_only && status.recording_only) {
             return Ok(());
         }
         if paused {
-            if status.recording {
+            if status.recording && !recording_only {
                 return Err("Recording".into());
             }
             if self.buffer_on_disk() {
-                let _ = self.rpc("diskStop", json!({}));
+                self.rpc("diskStop", json!({}))?;
                 let deadline = Instant::now() + DISK_START_TIMEOUT;
                 while self.buffer_on_disk() && Instant::now() < deadline {
                     thread::sleep(Duration::from_millis(50));
                 }
+                if self.buffer_on_disk() { return Err("The disk buffer did not stop in time".into()); }
             }
-            self.rpc("bufferPaused", json!({ "paused": true }))?;
+            self.rpc("bufferPaused", json!({ "paused": true, "recordingOnly": recording_only }))?;
             *self.disk.lock().unwrap() = DiskBuffer::default();
             let _ = fs::remove_dir_all(self.disk_dir());
             self.update(|s| {
                 s.buffering = false;
                 s.buffering_since = None;
                 s.buffer_on_disk = false;
-                s.waiting_for_signal = true;
+                s.recording_only = recording_only;
+                s.waiting_for_signal = !recording_only;
             });
             return Ok(());
         }
@@ -1122,7 +1132,7 @@ impl Engine {
             ram.0 = Instant::now();
             ram.1
         };
-        self.update(|s| s.waiting_for_signal = false);
+        self.update(|s| { s.waiting_for_signal = false; s.recording_only = false; });
         // The disk carries the rest of a long buffer, whether chosen or moved there when memory ran low.
         let s = self.settings.lock().unwrap().clone();
         if s.disk_buffer || ram_seconds < s.buffer_seconds {
@@ -1245,16 +1255,6 @@ impl Engine {
         self.media(&refs, true).map(|_| ()).inspect_err(|_| { let _ = fs::remove_file(file); })
     }
 
-    fn save_replay(&self) -> Result<String, String> {
-        let (tx, rx) = channel();
-        *self.saved.lock().unwrap() = Some(tx);
-        let result = self.rpc("save", json!({})).and_then(|_| {
-            rx.recv_timeout(SAVE_TIMEOUT).map_err(|_| "The replay did not save in time".to_string())
-        });
-        *self.saved.lock().unwrap() = None;
-        result
-    }
-
     fn save_range(&self, output: &Path, seconds: i64) -> Result<(), String> {
         self.rpc("saveRange", json!({ "path": output, "seconds": seconds.max(0) }))
             .map(|_| ())
@@ -1264,13 +1264,7 @@ impl Engine {
     pub fn checkpoint_replay(&self, output: &Path, seconds: u64) -> Result<(), String> {
         let _saving = self.clip_lock.try_lock().map_err(|_| "A clip is being saved.")?;
         if !self.status().buffering { return Err("Replay buffer is not running.".into()); }
-        if self.save_range(output, seconds.min(i64::MAX as u64) as i64).is_ok() {
-            return Ok(());
-        }
-        let replay = PathBuf::from(self.save_replay()?);
-        let result = self.media(&["trim".as_ref(), replay.as_os_str(), output.as_os_str(), seconds.to_string().as_ref()], true);
-        let _ = fs::remove_file(replay);
-        result.map(|_| ())
+        self.save_range(output, seconds.min(i64::MAX as u64) as i64)
     }
 
     pub fn duration(&self, file: &Path) -> Result<f64, String> {
@@ -1280,6 +1274,14 @@ impl Engine {
 
     pub fn video_is_hdr(&self, file: &Path) -> Result<bool, String> {
         Ok(self.media(&["video-range".as_ref(), file.as_os_str()], true)?.trim() == "hdr")
+    }
+
+    pub fn smart_trim_bounds(&self, file: &Path, start: f64, end: f64) -> Option<[f64; 3]> {
+        let start = start.to_string();
+        let end = end.to_string();
+        let answer = self.media(&["smart-bounds".as_ref(), file.as_os_str(), start.as_ref(), end.as_ref()], true).ok()?;
+        let mut values = answer.split_whitespace().map(|value| value.parse::<f64>().ok());
+        Some([values.next()??, values.next()??, values.next()??])
     }
 
     /// Runs one afterclip-media.exe job. Background work drops in priority, so it can't compete with a game.
@@ -1326,19 +1328,22 @@ impl Engine {
     }
 
     pub fn toggle_record(&self) -> Result<bool, String> {
+        let _record_change = self.record_control.lock().unwrap();
         if self.status().recording {
             self.rpc("recordStop", json!({}))?;
             return Ok(false);
         }
+        if self.status().privacy_paused { return Err("Resume privacy pause before starting a recording.".into()); }
         let prefix = self.video_prefix("Recording");
         let folder = self.game_folder(self.recordings_dir());
         fs::create_dir_all(&folder).map_err(|e| format!("Could not create {}: {e}", folder.display()))?;
         let file = unique_path(&folder.join(format!("{prefix}_{}.mp4", timestamp())));
         *self.recording_file.lock().unwrap() = Some(file.clone());
+        self.note_recording_files(None, Some(&file));
         self.marker_count.store(0, Ordering::SeqCst);
-        let (split, pauseable) = {
+        let (split, pauseable, recording_only) = {
             let settings = self.settings.lock().unwrap();
-            (settings.record_split_seconds, settings.pauseable_recording)
+            (settings.record_split_seconds, settings.pauseable_recording, settings.recording_only)
         };
         let started = self.rpc("recordStart", json!({
             "path": file,
@@ -1349,9 +1354,44 @@ impl Engine {
         }));
         if let Err(e) = started {
             *self.recording_file.lock().unwrap() = None;
+            if !file.is_file() { self.note_recording_files(Some(&file), None); }
             return Err(e);
         }
+        if recording_only {
+            if let Err(error) = self.change_buffer_pause(true, true) {
+                (self.on_event)(EngineEvent::Warning(format!("Recording started with replay buffering: {error}")));
+            }
+        }
         Ok(true)
+    }
+
+    fn note_recording_files(&self, finished: Option<&Path>, started: Option<&Path>) {
+        if let Err(error) = self.recording_journal.change(finished, started) {
+            (self.on_event)(EngineEvent::Warning(error));
+        }
+    }
+
+    pub fn restore_replay_after_recording(&self) -> Result<(), String> {
+        let _record_change = self.record_control.lock().unwrap();
+        let status = self.status();
+        if status.recording_only && !status.recording {
+            self.change_buffer_pause(false, true)?;
+        }
+        Ok(())
+    }
+
+    pub fn toggle_privacy(&self) -> Result<bool, String> {
+        let _record_change = self.record_control.lock().unwrap();
+        let status = self.status();
+        if status.state == "starting" { return Err("Wait for capture to finish starting.".into()); }
+        let paused = !status.privacy_paused;
+        if status.state == "ready" { self.rpc("capturePrivacy", json!({ "paused": paused }))?; }
+        if !paused { self.ram.lock().unwrap().0 = Instant::now(); }
+        self.update(|s| {
+            s.privacy_paused = paused;
+            if !paused && s.buffering { s.buffering_since = Some(crate::now_ms() as u128); }
+        });
+        Ok(paused)
     }
 
     pub fn pause_recording(&self) -> Result<(), String> {
@@ -1496,8 +1536,9 @@ fn card_sound_device(dshow_id: &str, inputs: Option<&[(String, String)]>) -> Str
 }
 
 /// The RAM buffer's size cap, which must not cut it short, so it leaves headroom over the estimate.
-fn buffer_max_mb(seconds: i64, bitrate_kbps: i64) -> i64 {
-    estimate_buffer_mb(seconds, bitrate_kbps) * 3 / 2 + 64
+fn buffer_max_mb(seconds: i64, bitrate_kbps: i64, budget_mb: i64) -> i64 {
+    let automatic = estimate_buffer_mb(seconds, bitrate_kbps) * 3 / 2 + 64;
+    if budget_mb == 0 { automatic } else { automatic.min(budget_mb) }
 }
 
 /// The folder a file is in, for copies made from it.

@@ -3,6 +3,7 @@ use notify::{EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 use std::collections::{BTreeMap, HashSet};
 
 const KINDS: [&str; 3] = ["clip", "recording", "screenshot"];
+const MAX_PENDING_CHANGES: usize = 256;
 
 #[derive(Clone)]
 pub(crate) struct FileEntry {
@@ -58,6 +59,17 @@ fn file_info(path: PathBuf, kind: &'static str) -> Option<FileEntry> {
 impl Catalogue {
     pub(crate) fn invalidate(&self) {
         self.dirty.lock().unwrap().rescan = true;
+    }
+
+    pub(crate) fn file_changed(&self, path: &Path) {
+        let mut changes = self.dirty.lock().unwrap();
+        if !changes.rescan {
+            changes.paths.insert(path.to_path_buf());
+            if changes.paths.len() > MAX_PENDING_CHANGES {
+                changes.rescan = true;
+                changes.paths.clear();
+            }
+        }
     }
 
     pub(crate) fn entries(&mut self, engine: &Engine) -> impl Iterator<Item = &FileEntry> {
@@ -124,7 +136,7 @@ impl Catalogue {
                             .paths
                             .iter()
                             .any(|path| extension_kind(path).is_none())
-                        || changes.paths.len() > 256
+                        || changes.paths.len() > MAX_PENDING_CHANGES
                     {
                         changes.rescan = true;
                     } else {
@@ -149,5 +161,37 @@ impl Catalogue {
             );
         }
         self.scanned = Some(Instant::now());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_saved_file_updates_without_rescanning_the_library() {
+        let output = std::env::temp_dir().join(format!("afterclip-catalogue-{}", std::process::id()));
+        let mut settings = Settings::defaults(&output, 1280, 720);
+        settings.output_dir = output.to_string_lossy().into_owned();
+        let engine = Engine::new(output.clone(), output.clone(), settings, Box::new(|_| {}));
+        let clips = engine.clips_dir();
+        fs::create_dir_all(&clips).unwrap();
+        let saved = clips.join("saved.mp4");
+        let unrelated = clips.join("unrelated.mp4");
+        fs::write(&saved, b"saved").unwrap();
+        fs::write(&unrelated, b"unrelated").unwrap();
+        // A warm catalogue without a watcher models a folder where change notifications are unavailable.
+        let mut catalogue = Catalogue {
+            folders: vec![clips, engine.recordings_dir(), engine.screenshots_dir()],
+            scanned: Some(Instant::now()),
+            ..Catalogue::default()
+        };
+        catalogue.file_changed(&saved);
+        let files: Vec<_> = catalogue.entries(&engine).map(|entry| entry.path.clone()).collect();
+        fs::remove_file(saved.clone()).unwrap();
+        fs::remove_file(unrelated).unwrap();
+        fs::remove_dir(engine.clips_dir()).unwrap();
+        fs::remove_dir(output).unwrap();
+        assert_eq!(files, [saved]);
     }
 }

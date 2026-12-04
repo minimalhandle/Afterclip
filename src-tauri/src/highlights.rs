@@ -132,6 +132,7 @@ pub fn export_highlights(
     }
     let selected: std::collections::BTreeSet<_> = payload.markers.into_iter().collect();
     let mut results: Vec<_> = {
+        let _slot = heavy_work::enter(true);
         let _storage = core.storage_lock.lock().unwrap();
         selected
             .into_iter()
