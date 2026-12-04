@@ -341,6 +341,15 @@ pub fn is_self_elevated() -> bool {
     token_elevated(unsafe { GetCurrentProcess() }) == Some(true)
 }
 
+/// Whether an administrator has let elevated copies run as test copies on this PC, as GitHub's test machines do,
+/// where everything runs as administrator. Only administrators can write this key.
+pub fn elevated_test_copies_allowed() -> bool {
+    winreg::RegKey::predef(winreg::enums::HKEY_LOCAL_MACHINE)
+        .open_subkey(r"SOFTWARE\Afterclip")
+        .and_then(|key| key.get_value::<u32, _>("AllowElevatedTestCopies"))
+        .is_ok_and(|on| on == 1)
+}
+
 fn blocked_by_elevation(pid: u32) -> bool {
     unsafe {
         let Ok(handle) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else {

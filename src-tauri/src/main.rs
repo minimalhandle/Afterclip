@@ -1845,7 +1845,7 @@ fn apply_settings(core: &Shared, change: impl FnOnce(&Settings) -> Result<Settin
     // Unelevated, it can wait: an off setting never uses the task, and the next elevated start tidies it.
     let remote_changed = clean.remote_port() != current.remote_port();
     let usage_changed = clean.usage_ping != current.usage_ping;
-    if clean.run_as_admin != current.run_as_admin && win32::is_self_elevated() {
+    if clean.run_as_admin != current.run_as_admin && win32::is_self_elevated() && !api::is_test_instance() {
         sync_elevated_task(&core.ui_log, clean.run_as_admin);
     }
     clean.save(&core.settings_file).map_err(|e| format!("Could not save settings: {e}"))?;
@@ -2409,7 +2409,8 @@ fn main() {
                     std::process::exit(0);
                 }
             }
-            if win32::is_self_elevated() {
+            // A test copy leaves the real install's elevated start alone.
+            if win32::is_self_elevated() && !api::is_test_instance() {
                 win32::accept_second_instance_message(&app.config().identifier);
                 let _ = fs::create_dir_all(&home);
                 sync_elevated_task(&home.join("ui.log"), settings.run_as_admin);

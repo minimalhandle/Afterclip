@@ -19,9 +19,11 @@ const BIND_TRIES: u32 = 15;
 const BIND_RETRY: Duration = Duration::from_millis(200);
 
 /// True for a copy started by the tests, which must not touch a real running copy.
-/// Never while elevated: these variables redirect files and open a debug port, and anything can set them.
+/// Not while elevated, unless an administrator has allowed it for this PC: these variables redirect files and open a
+/// debug port, and an unelevated program can set them for the elevated copy, but it can't write the allowance.
 pub fn is_test_instance() -> bool {
-    std::env::var_os("AFTERCLIP_HOME").is_some() && !crate::win32::is_self_elevated()
+    std::env::var_os("AFTERCLIP_HOME").is_some()
+        && (!crate::win32::is_self_elevated() || crate::win32::elevated_test_copies_allowed())
 }
 
 pub trait ApiHandlers: Send + Sync + 'static {

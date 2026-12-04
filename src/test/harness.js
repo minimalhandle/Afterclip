@@ -1,6 +1,5 @@
 // Shared helpers for tests that drive the real Afterclip exe from outside, in throwaway folders.
 const { execFileSync, spawn } = require('node:child_process');
-const { EventEmitter } = require('node:events');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
@@ -52,39 +51,6 @@ if ($r.L -le $s.Left -and $r.T -le $s.Top -and $r.R -ge $s.Right -and $r.B -ge $
   }
 }
 
-/** True when these tests have administrator rights, as on GitHub's test machines. */
-function runningAsAdministrator() {
-  if (runningAsAdministrator.answer === undefined) {
-    try {
-      execFileSync('net', ['session'], { stdio: 'ignore', windowsHide: true });
-      runningAsAdministrator.answer = true;
-    } catch {
-      runningAsAdministrator.answer = false;
-    }
-  }
-  return runningAsAdministrator.answer;
-}
-
-/** Starts Afterclip with a normal user's rights, because an elevated copy won't run as a test copy. Stands in for
- * the spawned process: it has the app's own process ID and says when it exits, but its output isn't captured. */
-function startUnelevated(env) {
-  const pid = Number(execFileSync('powershell', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', path.join(__dirname, 'start-unelevated.ps1'), exe],
-    { encoding: 'utf8', windowsHide: true, env }).trim());
-  if (!Number.isInteger(pid) || pid <= 0) throw new Error('Could not start Afterclip without administrator rights');
-  const app = new EventEmitter();
-  app.pid = pid;
-  const watch = setInterval(() => {
-    try {
-      process.kill(pid, 0);
-    } catch {
-      clearInterval(watch);
-      app.emit('exit', null, null);
-    }
-  }, 500);
-  watch.unref();
-  return app;
-}
-
 /** Prints what a test copy of Afterclip said before it failed to start, which is all there is to go on in CI. */
 function explainFailedStart(home, exited, printed) {
   console.error(`Afterclip didn't start. ${exited === null ? 'It was still running.' : `It exited with ${exited}.`}`);
@@ -124,10 +90,9 @@ async function startApp(settings) {
   fs.writeFileSync(path.join(userData, 'settings.json'), JSON.stringify({ outputDir: output, screenshotHotkey: '', seenVersion: version, bufferOnlyInGames: false, extendOnDoublePress: false, ...settings }));
   // AFTERCLIP_HOME makes this a separate test copy, with its own folders and port, beside any real running app.
   const env = { ...process.env, AFTERCLIP_HOME: home, AFTERCLIP_API_PORT: TEST_PORT };
-  // AFTERCLIP_TEST_UNELEVATED=1 tries the GitHub way of starting it on any PC.
-  const app = process.env.AFTERCLIP_TEST_UNELEVATED === '1' || runningAsAdministrator() ? startUnelevated(env) : spawn(exe, [], { stdio: ['ignore', 'pipe', 'pipe'], env });
+  const app = spawn(exe, [], { stdio: ['ignore', 'pipe', 'pipe'], env });
   let printed = '';
-  for (const stream of [app.stdout, app.stderr]) stream?.on('data', (chunk) => { printed = (printed + chunk).slice(-8000); });
+  for (const stream of [app.stdout, app.stderr]) stream.on('data', (chunk) => { printed = (printed + chunk).slice(-8000); });
   let exited = null;
   app.on('exit', (code, signal) => { exited = signal ?? code; });
 

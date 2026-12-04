@@ -118,8 +118,13 @@ jobs:
       - name: Build the app
         working-directory: src-tauri
         run: cargo build --release --locked
-      # These run as administrator with UAC on. An elevated Afterclip refuses to be a test copy, so the tests
-      # start it with a normal user's rights (src/test/start-unelevated.ps1).
+      # Everything here runs as administrator, and an elevated Afterclip only runs as a test copy where an
+      # administrator has allowed it. Only administrators can write this key, so nothing else can turn it on.
+      - name: Allow elevated test copies on this machine
+        shell: pwsh
+        run: |
+          New-Item -Path 'HKLM:\SOFTWARE\Afterclip' -Force | Out-Null
+          New-ItemProperty -Path 'HKLM:\SOFTWARE\Afterclip' -Name AllowElevatedTestCopies -PropertyType DWord -Value 1 -Force | Out-Null
       - name: End-to-end
         run: npm run test:e2e
       - name: Buffer on disk
