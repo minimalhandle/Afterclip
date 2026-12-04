@@ -161,6 +161,8 @@ kbd { padding: 1px 6px; border-radius: 5px; background: var(--surface-2); font: 
 .setting-name { font-weight: 600; }
 .setting-desc { color: var(--muted); font-size: 12px; }
 .setting select { flex: none; width: 168px; }
+/* A field beside a setting keeps its own width, so it never squeezes the description into a narrow column. */
+.setting > input:not([type=checkbox]) { flex: none; width: 150px; }
 .card-title .profile { width: 130px; font-weight: 400; }
 .key-field { flex: none; width: 150px; text-align: center; }
 .pane > .note { margin: 0 4px 10px; }

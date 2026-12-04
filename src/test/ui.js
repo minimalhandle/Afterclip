@@ -1008,9 +1008,16 @@ foreach ($i in 1..10) { [void][N.M]::SetCursorPos(${from.x} + (250 - ${from.x}) 
     for (const pane of ['video', 'controls', 'clips']) {
       await panel.eval(`document.querySelector('.nav-item[data-pane=${pane}]').click()`);
       await panel.shot(`3a-settings-${pane}`);
+      if (pane === 'video') {
+        await panel.eval("document.getElementById('replayRamMb').scrollIntoView({ block: 'center' })");
+        await panel.shot('3a-settings-video-memory');
+      }
       await panel.eval("document.getElementById('crumb-root').click()");
     }
     check('every setting section opens', await panel.eval(`(() => { for (const b of document.querySelectorAll('.nav-item')) { b.click(); if (document.querySelector('.pane:not([hidden])')?.dataset.pane !== b.dataset.pane) return false; } document.getElementById('go-back').click(); return true; })()`));
+    // A control that grows to fill its row squeezes the setting's name and description into a narrow column.
+    const squeezed = await panel.eval(`(() => { const out = []; for (const b of document.querySelectorAll('.nav-item')) { b.click(); for (const row of document.querySelectorAll('.pane:not([hidden]) .setting')) { const text = row.querySelector(':scope > .setting-text'); const width = row.getBoundingClientRect().width; if (text && width > 0 && text.getBoundingClientRect().width < width * 0.4) out.push(b.dataset.pane + ': ' + text.querySelector('.setting-name')?.textContent); } } document.getElementById('go-back').click(); return out; })()`);
+    check('no setting is squeezed beside its control', squeezed.length === 0, squeezed.join('; '));
     await panel.shot('3b-panel-quality-full');
     await panel.eval("(() => { const b = document.getElementById('bufferMinutes'); b.value = '0.5'; b.dispatchEvent(new Event('change')); })()");
     await waitFor(async () => (await api.status()).state !== 'ready', 8000, 'restart to begin').catch(() => undefined);
@@ -1047,12 +1054,15 @@ foreach ($i in 1..10) { [void][N.M]::SetCursorPos(${from.x} + (250 - ${from.x}) 
     // Trim by dragging the real handle with real mouse events through the debugger.
     const box = await editor.eval(`(() => { const t = document.getElementById('trim').getBoundingClientRect(); const h = document.getElementById('handle-end').getBoundingClientRect(); return { left: t.left, width: t.width, x: h.left + h.width / 2, y: h.top + h.height / 2 }; })()`);
     const dur = await editor.eval('document.getElementById("video").duration');
-    const toX = box.left + box.width * (5 / dur);
+    // 5 seconds in, or less on a short clip: how much the Full quality clip holds depends on how fast capture came back.
+    const target = Math.min(5, dur * 0.7);
+    const toX = box.left + box.width * (target / dur);
     for (const [type, x, buttons] of [['mouseMoved', box.x, 0], ['mousePressed', box.x, 1], ['mouseMoved', (box.x + toX) / 2, 1], ['mouseMoved', toX, 1], ['mouseReleased', toX, 0]]) {
       await editor.send('Input.dispatchMouseEvent', { type, x, y: box.y, button: type === 'mouseMoved' && !buttons ? 'none' : 'left', buttons, clickCount: type.startsWith('mouseM') ? 0 : 1 });
     }
     const label = await editor.eval("document.querySelector('.segment-foot span').textContent");
-    check('dragging the end handle trims', /^0:0[45]/.test(label), label);
+    const [, minutes, seconds] = /^(\d+):([\d.]+)/.exec(label) || [];
+    check('dragging the end handle trims', Math.abs(minutes * 60 + +seconds - target) < 0.3, `${label} for ${target.toFixed(1)}s of ${dur.toFixed(1)}s`);
     await editor.shot('4-editor-trim');
 
     const clips = path.join(output, 'Clips');
@@ -1062,7 +1072,7 @@ foreach ($i in 1..10) { [void][N.M]::SetCursorPos(${from.x} + (250 - ${from.x}) 
     const edited = await waitFor(() => { const f = newFile(); return f && /Saved/.test(fs.existsSync(path.join(clips, f)) ? 'Saved' : '') && f; }, 15000, 'trimmed file');
     await waitFor(() => editor.eval("!document.getElementById('export').disabled"), 15000, 'export to finish');
     const trimmedLength = lengthOf(path.join(clips, edited));
-    check('trim saves a new file', /^Edit_/.test(edited) && trimmedLength >= 4 && trimmedLength <= 6.5, `${edited} ${trimmedLength.toFixed(2)}s`);
+    check('trim saves a new file', /^Edit_/.test(edited) && Math.abs(trimmedLength - target) < 1, `${edited} ${trimmedLength.toFixed(2)}s`);
     check('trim keeps its separate tracks', audioTracks(path.join(clips, edited)) === 3 || audioTracks(path.join(clips, edited)) === audioTracks(multi.file));
 
     before.add(edited);
