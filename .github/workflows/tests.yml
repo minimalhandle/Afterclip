@@ -104,15 +104,17 @@ jobs:
       - name: Build the engine, editor tools and Stream Deck plugin
         env:
           GITHUB_TOKEN: ${{ github.token }} # so the OBS downloads don't hit the signed-out API limit
-        shell: bash
+        # PowerShell, not bash: Git's bash finds its own tar first, which reads D:\ as a network host.
+        shell: pwsh
         run: |
-          node scripts/fetch-obs.js
-          node scripts/build-engine.js
-          node scripts/prepare-studio.js
-          node scripts/prepare-ocr.js
-          node scripts/build-plugin.js
+          $ErrorActionPreference = 'Stop'
+          foreach ($script in 'fetch-obs', 'build-engine', 'prepare-studio', 'prepare-ocr', 'build-plugin') {
+            node "scripts/$script.js"
+            if ($LASTEXITCODE -ne 0) { throw "$script failed" }
+          }
           # The packed plugin only goes into installers. The tests use the built plugin folder.
-          mkdir -p streamdeck/dist && touch streamdeck/dist/com.afterclip.clips.streamDeckPlugin
+          New-Item -ItemType Directory -Force streamdeck/dist | Out-Null
+          New-Item -ItemType File -Force streamdeck/dist/com.afterclip.clips.streamDeckPlugin | Out-Null
       - name: Build the app
         working-directory: src-tauri
         run: cargo build --release --locked
