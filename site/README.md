@@ -4,7 +4,7 @@ The website: one page, `index.html`, with its pictures in `assets/`.
 
 Run from the repository root with Node.js 20 or newer.
 
-- `node site/build.mjs` assembles the static site in `site/dist/` from `index.html`, `assets/`, `_headers` and `LICENSE`.
+- `node site/build.mjs` assembles the static site in `site/dist/` from `index.html`, `404.html`, `assets/`, `_headers` and `LICENSE`. The Inter font in `assets/fonts/` is served from the site itself, under the licence beside it.
 - `node site/build.mjs --serve` also serves it at http://127.0.0.1:8100/.
 
 ## Deploying
