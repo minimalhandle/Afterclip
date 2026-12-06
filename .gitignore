@@ -3,6 +3,7 @@ vendor/
 src-tauri/target/
 src-tauri/gen/
 streamdeck/dist/
+site/dist/
 *.log
 src/renderer/qrcode.js
 src/renderer/ocr-runtime/
