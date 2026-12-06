@@ -9,7 +9,7 @@ Run from the repository root with Node.js 20 or newer.
 
 ## Deploying
 
-Cloudflare Pages builds and publishes the site by itself whenever a change to it reaches `main`. Each push also gets a preview address, and any earlier deploy can be rolled back from the dashboard.
+Cloudflare Pages builds and publishes the site by itself whenever a change to it reaches `main`. Each push also gets a preview address, and any earlier deploy can be rolled back from the dashboard. The project's own address is `afterclip-6nr.pages.dev`, which search engines are told not to index; `afterclip.pages.dev` belongs to someone else.
 
 Set up once, in the Cloudflare dashboard under **Workers & Pages → Create → Pages → Connect to Git**:
 

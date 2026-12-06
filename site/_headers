@@ -8,3 +8,7 @@
 # not for ever; the page itself is checked on every visit.
 /assets/*
   Cache-Control: public, max-age=86400
+
+# Keep the project's own pages.dev address out of search results, so only afterclip.app is indexed.
+https://afterclip-6nr.pages.dev/*
+  X-Robots-Tag: noindex
