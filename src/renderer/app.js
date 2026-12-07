@@ -2546,7 +2546,7 @@ async function findOverlaps() {
   }
   // A saved clip's name ends with its length, such as _30s, or _full for the whole buffer.
   const length = (name) => {
-    const m = /_(d+)s(?:_d+)?.w+$/.exec(name);
+    const m = /_(\d+)s(?:_\d+)?\.\w+$/.exec(name);
     return m ? lengthLabel(Number(m[1])) : 'whole buffer';
   };
   const when = (file) => { const m = media.find((x) => x.file === file); return m ? timeAgo(m.mtime).toLowerCase() : ''; };
