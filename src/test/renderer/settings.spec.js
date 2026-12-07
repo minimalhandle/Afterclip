@@ -381,8 +381,15 @@ test.describe('Audio', () => {
     await page.click('#settings-list [data-pane="audio"]');
     await expect.poll(() => callsTo(page, 'set-meters')).toEqual([true]);
     await expect.poll(() => page.locator('[data-meter="-1"]').evaluate((e) => e.style.transform)).toBe('scaleX(0.766667)');
+    // Readings are held back, so one is still on its way when Audio closes: it mustn't fill a bar again.
+    await page.evaluate(() => {
+      window.heldLevels = [];
+      window.__mock.respond('levels', (_, state) => new Promise((resolve) => window.heldLevels.push(() => resolve(state.levels))));
+    });
+    await page.waitForFunction(() => window.heldLevels.length > 0);
     await page.click('#go-back');
     await expect.poll(() => callsTo(page, 'set-meters')).toEqual([true, false]);
+    await page.evaluate(async () => { window.heldLevels.forEach((release) => release()); await new Promise((r) => setTimeout(r, 50)); });
     await expect(page.locator('[data-meter="-1"]')).toHaveAttribute('style', 'transform: scaleX(0);');
   });
 

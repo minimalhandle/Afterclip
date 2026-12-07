@@ -1366,6 +1366,7 @@ async function pollLoud() {
   loudBusy = true;
   const db = await api.invoke('loud-level', $('autoClipSource').value).catch(() => null);
   loudBusy = false;
+  if (!loudTimer) return;
   const fill = $('auto-clip-fill');
   const note = $('auto-clip-now');
   if (typeof db !== 'number') {
@@ -1383,7 +1384,8 @@ async function pollLoud() {
 
 async function pollLevels() {
   const levels = await api.invoke('levels').catch(() => null);
-  if (!Array.isArray(levels)) return;
+  // A reading still on its way when the meters stop would leave a bar stuck part full.
+  if (!meterTimer || !Array.isArray(levels)) return;
   for (const { index, db } of levels) {
     const fill = document.querySelector(`[data-meter="${index}"]`);
     if (fill) fill.style.transform = `scaleX(${Math.max(0, Math.min(1, (db - METER_FLOOR_DB) / -METER_FLOOR_DB))})`;

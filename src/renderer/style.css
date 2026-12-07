@@ -357,6 +357,8 @@ kbd { padding: 1px 6px; border-radius: 5px; background: var(--surface-2); font: 
 #pin-selection { cursor: crosshair; touch-action: none; }
 .share-option { background: var(--surface); padding: 8px; border-radius: 8px; }
 .share-option label { white-space: nowrap; }
+#edits select { width: auto; }
+#edits .note { flex-basis: 100%; }
 #layout label { display: flex; align-items: center; gap: 8px; }
 #layout-crop { width: 160px; padding: 0; }
 #recipe-size, #angle-offset { width: 86px; flex: none; }

@@ -66,6 +66,8 @@ function layoutProblems() {
       if (x > 2 && y > 2) problems.push(`${name(a)} overlaps ${name(b)} by ${Math.round(x)}×${Math.round(y)}`);
     }
     const e = controls[i];
+    // A label that doesn't clip still lets a control inside it spill over whatever comes next.
+    if (e.tagName === 'LABEL' && e.scrollWidth > e.clientWidth + 1) problems.push(`${name(e)} is ${e.scrollWidth - e.clientWidth}px too narrow for what's in it`);
     const r = e.getBoundingClientRect();
     for (let a = e.parentElement; a && a !== document.body; a = a.parentElement) {
       if (getComputedStyle(a).overflowX === 'visible') continue;
