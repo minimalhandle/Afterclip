@@ -409,6 +409,8 @@ test.describe('Audio', () => {
     expect(saved.audioPresets).toEqual([expect.objectContaining({ name: 'Console night', gameAudio: true, pushToTalk: false })]);
     await expect(page.locator('#audio-preset')).toHaveValue('Console night');
     await page.click('[data-add="input"]');
+    // The added source saves after a moment: wait for it, so it isn't taken for the preset's save.
+    await page.waitForFunction(() => window.__mock.callsTo('save-settings').some((c) => c.audioSources.length === 3), null, { timeout: 4000 });
     await resetCalls(page);
     await page.click('#audio-preset-apply');
     saved = await nextSave(page);
