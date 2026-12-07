@@ -276,7 +276,39 @@ Some details:
 
 ## Tests
 
-Build first with `npm run dist`, and run these from a normal, non-administrator terminal.
+[docs/TESTING.md](docs/TESTING.md) says which test covers each feature, which run on GitHub, and which need your
+PC and why. GitHub runs the renderer, Rust, plugin, media and colour-card tests on every push and pull request.
+
+Checks every window, button, setting and screenshot in Microsoft Edge with a stand-in backend. It needs no build
+and doesn't touch the desktop, so it's safe to run any time:
+
+```bash
+npm run test:renderer
+```
+
+Screenshots made on your PC are kept in `src/test/renderer/baselines/local`, out of git. After changing the look
+on purpose, accept it with `npm run test:renderer -- visual --update-snapshots`. GitHub uses its own set,
+saved in `baselines/ci`; [docs/TESTING.md](docs/TESTING.md#screenshots) says how to renew it.
+
+Everything below needs a build first, with `npm run dist`. Run it from a normal, non-administrator terminal.
+
+Runs every test GitHub can't, one after another, and ends with a summary. Close your games first:
+
+```bash
+npm run test:local
+```
+
+Add `-- --all` to also run the tests GitHub runs, or `-- --no-prompts` to leave it running unattended, which skips
+the checks that ask you to press a controller button or open a game.
+
+Checks the hardware GitHub's machines don't have: each GPU encoder and codec, a capture card, a controller, the
+Stream Deck app and its keys, and hooking a real game. It checks only the hardware it finds and lists what it
+skipped. Set `AFTERCLIP_TEST_CARD` to part of your card's name, or `AFTERCLIP_TEST_GAME` to a game's exe, to name
+them. Add `-- --only=encoders,card` to pick checks:
+
+```bash
+npm run test:hardware
+```
 
 These two are safe to run during a game:
 

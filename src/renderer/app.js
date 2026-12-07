@@ -1366,6 +1366,7 @@ async function pollLoud() {
   loudBusy = true;
   const db = await api.invoke('loud-level', $('autoClipSource').value).catch(() => null);
   loudBusy = false;
+  if (!loudTimer) return;
   const fill = $('auto-clip-fill');
   const note = $('auto-clip-now');
   if (typeof db !== 'number') {
@@ -1383,7 +1384,8 @@ async function pollLoud() {
 
 async function pollLevels() {
   const levels = await api.invoke('levels').catch(() => null);
-  if (!Array.isArray(levels)) return;
+  // A reading still on its way when the meters stop would leave a bar stuck part full.
+  if (!meterTimer || !Array.isArray(levels)) return;
   for (const { index, db } of levels) {
     const fill = document.querySelector(`[data-meter="${index}"]`);
     if (fill) fill.style.transform = `scaleX(${Math.max(0, Math.min(1, (db - METER_FLOOR_DB) / -METER_FLOOR_DB))})`;
@@ -2408,7 +2410,7 @@ $('cleanMicSwitch').onchange = () => api.invoke('toggle-clean-mic').catch(() => 
 $('marker').onclick = () => api.invoke('add-marker').catch(() => undefined);
 $('screenshot').onclick = () => api.invoke('screenshot').catch(() => undefined);
 for (const id of ['recordSplit', 'gameAudio','gameAudioOwnTrack', 'encoder', 'toastEnabled', 'beepEnabled', 'startMinimized', 'closeToTray', 'launchOnStartup',
-  'clipAfterSeconds', 'extendOnDoublePress', 'bufferOnlyInGames', 'verticalFaceCam', 'pushToTalk', 'gameFolders', 'lowSpaceWarnGb', 'cameraCorner', 'cameraSize', 'verticalMode', 'evenAudio']) $(id).onchange = () => scheduleSave();
+  'clipAfterSeconds', 'extendOnDoublePress', 'bufferOnlyInGames', 'verticalFaceCam', 'pushToTalk', 'gameFolders', 'keepTagged', 'lowSpaceWarnGb', 'cameraCorner', 'cameraSize', 'verticalMode', 'evenAudio']) $(id).onchange = () => scheduleSave();
 $('cameraEnabled').onchange = () => { renderCamera(); scheduleSave(); };
 $('verticalMode').addEventListener('change', () => { renderCamera(); renderSummary(); });
 $('remoteStreamDeck').onchange = () => { remote.on = $('remoteStreamDeck').checked; renderRemote(); scheduleSave(); };
@@ -2546,7 +2548,7 @@ async function findOverlaps() {
   }
   // A saved clip's name ends with its length, such as _30s, or _full for the whole buffer.
   const length = (name) => {
-    const m = /_(d+)s(?:_d+)?.w+$/.exec(name);
+    const m = /_(\d+)s(?:_\d+)?\.\w+$/.exec(name);
     return m ? lengthLabel(Number(m[1])) : 'whole buffer';
   };
   const when = (file) => { const m = media.find((x) => x.file === file); return m ? timeAgo(m.mtime).toLowerCase() : ''; };
@@ -2672,6 +2674,8 @@ refresh().then((state) => {
   settings = state.settings;
   renderStatus();
   fillForm();
+  // The first refresh drew it before there were settings to ask about.
+  renderUsageOffer();
   updateLiveViews();
   renderSectionList();
   api.invoke('display-info').then((d) => {

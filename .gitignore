@@ -10,3 +10,9 @@ src/renderer/ocr-runtime/
 
 # Local tool settings
 .claude/
+
+# Renderer test suite: generated media, results, report and this machine's own screenshot baselines
+src/test/renderer/.assets/
+src/test/renderer/.results/
+src/test/renderer/.report/
+src/test/renderer/baselines/local/

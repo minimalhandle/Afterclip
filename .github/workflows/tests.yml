@@ -1,13 +1,20 @@
 # Runs the tests on GitHub's Windows machines, which are free for a public repository. The capture job builds the
 # real app and drives it on a colour card, on Windows' software renderer with the x264 encoder, so it needs no
-# graphics card. Local only, because they need a real screen or sound device: npm run test:ui, test:capture and
-# test:beeps.
+# graphics card. The renderer job opens every window in Edge with a stand-in backend and checks every control and
+# screenshot. Local only, because they need a real screen, sound device or hardware: npm run test:local, which runs
+# test:capture, test:ui, test:beeps and test:hardware. docs/TESTING.md maps every feature to its tests.
 name: Tests
 
 on:
   push:
     branches: [main]
   pull_request:
+  workflow_dispatch:
+    inputs:
+      update-screenshots:
+        description: Save new screenshots, for when the look changed on purpose (download the renderer-baselines artifact and commit it)
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -56,6 +63,49 @@ jobs:
         run: |
           node scripts/build-plugin.js
           node src/test/plugin-test.js
+
+  renderer:
+    name: Windows, buttons and screenshots
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+      # Up to three tries: ffmpeg-static downloads ffmpeg from GitHub while installing, which occasionally fails.
+      - name: npm ci
+        shell: pwsh
+        run: |
+          foreach ($try in 1..3) {
+            npm ci
+            if ($LASTEXITCODE -eq 0) { exit 0 }
+            if ($try -lt 3) { Start-Sleep -Seconds 30 }
+          }
+          throw 'npm ci failed 3 times'
+      # Microsoft Edge is already installed on GitHub's Windows machines, and is what the tests run in.
+      - name: Renderer tests
+        if: ${{ !inputs.update-screenshots }}
+        run: npm run test:renderer
+      - name: Save new screenshots
+        if: ${{ inputs.update-screenshots }}
+        run: npm run test:renderer -- visual --update-snapshots=all
+      - name: Keep the new screenshots
+        if: ${{ inputs.update-screenshots }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: renderer-baselines
+          path: src/test/renderer/baselines/ci
+      - name: Keep the failures
+        if: ${{ failure() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: renderer-results
+          path: |
+            src/test/renderer/.results
+            src/test/renderer/.report
+          retention-days: 14
 
   media:
     name: Native media tests
