@@ -455,6 +455,8 @@ test.describe('Controls', () => {
     expect((await nextSave(page)).markerKeys[0].hotkey).toBe('Ctrl+Alt+C');
     for (let i = 1; i < 8; i++) await page.click('#add-marker-key');
     await expect(page.locator('#add-marker-key')).toBeDisabled();
+    // The adds save after a moment, which must land before the remove, or it would look like the remove.
+    await page.waitForFunction(() => window.__mock.callsTo('save-settings').some((c) => c.markerKeys.length === 8), null, { timeout: 4000 });
     await resetCalls(page);
     await page.locator('#marker-keys .marker-key button.remove').first().click();
     expect((await nextSave(page)).markerKeys).toHaveLength(7);

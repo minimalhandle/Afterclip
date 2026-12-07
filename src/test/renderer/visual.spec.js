@@ -2,8 +2,12 @@
 // or baselines/local (on your PC). A change in look fails here until the new look is accepted with
 //   npm run test:renderer -- visual --update-snapshots
 // Each window is shot at its size in the app. Settings sections are shot whole: the window grows to fit them.
-// Videos are hidden in the shots, since a decoded frame can differ by a pixel between machines.
+// Videos, and the layout preview drawn from one, are hidden in the shots, since a decoded frame can differ by a
+// pixel between machines. They're made invisible rather than masked: a mask covers a video's whole box, which can
+// be bigger than its picture and hide the controls beside it.
 const { test, expect, fixtures } = require('./helpers');
+
+const HIDDEN = 'video, #vertical-preview';
 
 /** Grows the window until a scrolling part fits, so its whole content is in the shot. */
 async function fitHeight(page, selector) {
@@ -20,7 +24,11 @@ async function fitHeight(page, selector) {
 const shot = async (page, name, options = {}) => {
   // Fonts, images and the last layout settle before the shot.
   await page.evaluate(() => document.fonts.ready);
-  await expect(page).toHaveScreenshot(`${name}.png`, { mask: [page.locator('video')], ...options });
+  // The mouse is left where the last click was, which can be over a thumbnail it then scrubs.
+  await page.mouse.move(0, 0);
+  // Set from a script, as the pages' security policy blocks the style sheet Playwright's own style option adds.
+  await page.evaluate((selector) => document.querySelectorAll(selector).forEach((e) => { e.style.visibility = 'hidden'; }), HIDDEN);
+  await expect(page).toHaveScreenshot(`${name}.png`, options);
 };
 
 test.describe('panel', () => {
@@ -175,7 +183,7 @@ test.describe('Edit and share', () => {
       if (option === 'highlights') await expect(page.locator('#highlight-markers input')).toHaveCount(2);
       if (option === 'phone') await page.click('#phone-start');
       // The layout preview is drawn from the video, so it's hidden in the shot with it.
-      await shot(page, name, { mask: [page.locator('video'), page.locator('#vertical-preview')] });
+      await shot(page, name);
     });
   }
 });

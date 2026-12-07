@@ -51,7 +51,7 @@ or missing file, as well as on its own checks.
 
 ### Screenshots
 
-The visual suite compares each screenshot with a saved one, allowing 1% of pixels to differ. GitHub's Windows
+The visual suite compares each screenshot with a saved one, allowing up to 20 pixels to differ. Videos are hidden in the shots, since a decoded frame can differ slightly between machines. GitHub's Windows
 Server machines draw text a little differently from Windows 11, so there are two sets:
 
 - `src/test/renderer/baselines/ci`, saved in the repository and used on GitHub;
