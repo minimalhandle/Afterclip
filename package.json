@@ -17,11 +17,13 @@
     "test:disk": "node src/test/disk-buffer.js",
     "test:privacy": "node src/test/privacy-buffer.js",
     "test:beeps": "node src/test/beeps.js",
+    "test:renderer": "playwright test -c src/test/renderer",
     "plugin": "node scripts/build-plugin.js && npx -y @elgato/cli@1.10.4 pack streamdeck/com.afterclip.clips.sdPlugin --output streamdeck/dist --force --no-update-check",
     "brand": "node scripts/build-brand.js && tauri icon branding/afterclip-icon-1024.png -o src-tauri/icons"
   },
   "devDependencies": {
     "@anthropic-ai/claude-code": "^2.1.333",
+    "@playwright/test": "^1.65.2",
     "@tauri-apps/cli": "^2.12.4",
     "ffmpeg-static": "^5.2.0",
     "ws": "^8.18.0"
