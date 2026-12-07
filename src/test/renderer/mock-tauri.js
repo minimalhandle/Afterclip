@@ -200,7 +200,7 @@ function installAfterclipMock(config) {
     'configure-recovery': ([seconds, mb]) => { Object.assign(state.studio.prefs, { recoverySeconds: seconds, recoveryMb: mb }); },
     'restore-replay': () => 'C:\\Afterclip test\\Clips\\Recovered replay.mp4',
     'checkpoint-now': () => { state.studio.recovery = Date.now(); },
-    'import-clips': () => ({ imported: 2, skipped: 0 }),
+    'import-clips': () => ({ count: 2, errors: [] }),
     'set-watch-folder': ([on]) => { state.studio.prefs.watchFolder = on ? 'D:\\Incoming' : null; },
     'audio-setup': () => state.audioSetup,
     'apply-audio-roles': () => null,
