@@ -843,7 +843,8 @@ foreach ($i in 1..10) { [void][N.M]::SetCursorPos(${from.x} + (250 - ${from.x}) 
     check('the list updates and the selection clears', true);
     check('it confirms in the panel', /Recycle Bin/.test(await panel.eval('document.body.innerText')));
     await panel.eval("document.querySelector('#banner .banner-action').click()");
-    await waitFor(() => chosenFiles.every((f) => clipFiles().includes(f)), 10000, 'the deleted clips to come back');
+    await waitFor(() => chosenFiles.every((f) => clipFiles().includes(f)), 10000, 'the deleted clips to come back')
+      .catch(async (e) => { throw new Error(`${e.message}; the panel said: ${await panel.eval("document.getElementById('banner').textContent")}; back: ${chosenFiles.filter((f) => clipFiles().includes(f)).length} of ${chosenFiles.length}`); });
     check('Undo puts deleted clips back from the Recycle Bin', true);
     await waitFor(async () => (await listed()) === clipFiles().length, 5000, 'the restored clips in the list');
     await panel.eval(`${picks}[0].click()`);
@@ -1048,6 +1049,18 @@ foreach ($i in 1..10) { [void][N.M]::SetCursorPos(${from.x} + (250 - ${from.x}) 
 
     await waitFor(() => editor.eval("document.getElementById('video').readyState >= 2"), 10000, 'video to load');
     check('editor can load the video', true);
+    // Controls inherit full width, so a dropdown inside a label can run under the next one, or a box out of its panel.
+    const overlaps = await editor.eval(`(() => {
+      const out = [];
+      const inside = (a, b) => a.left >= b.left - 0.5 && a.right <= b.right + 0.5;
+      const search = document.getElementById('editor-search');
+      if (!inside(search.getBoundingClientRect(), search.closest('aside').getBoundingClientRect())) out.push('search box sticks out of the clip list');
+      const labels = [...document.querySelectorAll('.trim-options > label')].filter((l) => l.offsetParent);
+      for (const label of labels) for (const control of label.querySelectorAll('select, input')) if (!inside(control.getBoundingClientRect(), label.getBoundingClientRect())) out.push(label.textContent.trim() + ' control sticks out of its label');
+      for (let i = 1; i < labels.length; i++) { const a = labels[i - 1].getBoundingClientRect(), b = labels[i].getBoundingClientRect(); if (a.top === b.top && a.right > b.left + 0.5) out.push(labels[i - 1].textContent.trim() + ' runs under ' + labels[i].textContent.trim()); }
+      return out;
+    })()`);
+    check('editor controls stay in their own space', overlaps.length === 0, overlaps.join('; '));
     const moved = await editor.eval(`(async () => { const v = document.getElementById('video'); const before = v.currentTime; v.muted = true; await v.play(); await new Promise((r) => setTimeout(r, 1200)); v.pause(); return v.currentTime - before; })()`);
     check('editor preview actually plays', moved > 0.5, `${moved.toFixed(2)}s advanced`);
 

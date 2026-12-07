@@ -59,9 +59,14 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 const SHELL_CLASSES: [&str; 4] = ["Progman", "WorkerW", "Shell_TrayWnd", "Shell_SecondaryTrayWnd"];
-// Fullscreen browsers and video players are normal desktop use, and game capture can't hook browsers anyway.
-const NOT_GAMES: [&str; 16] = [
-    "explorer", "chrome", "msedge", "firefox", "brave", "opera", "vivaldi", "arc", "vlc", "mpv",
+// Fullscreen browsers, video players, chat, music and game launchers are normal desktop use, not games, and game
+// capture can't hook most of them anyway. Adding one as a game in Settings still captures it.
+const NOT_GAMES: &[&str] = &[
+    "explorer", "chrome", "msedge", "firefox", "brave", "opera", "vivaldi", "arc",
+    "vlc", "mpv", "mpc-hc64", "mpc-be64", "potplayermini64", "wmplayer", "veyra_qml_ui",
+    "discord", "discordptb", "discordcanary", "slack", "ms-teams", "teams", "zoom", "whatsapp", "telegram",
+    "spotify", "steam", "steamwebhelper", "epicgameslauncher", "battle.net", "eadesktop", "upc", "galaxyclient",
+    "obs64",
     "applicationframehost", "searchhost", "lockapp", "shellexperiencehost", "startmenuexperiencehost", "textinputhost",
 ];
 
@@ -1033,6 +1038,8 @@ mod tests {
         assert!(counts_as_game(false, "somegame", true), "a game you added, in a window");
         assert!(!counts_as_game(true, "chrome", false), "a fullscreen browser");
         assert!(counts_as_game(true, "chrome", true), "unless you added it");
+        assert!(!counts_as_game(true, "discord", false), "Discord filling the screen");
+        assert!(!counts_as_game(true, "spotify", false), "a music player filling the screen");
     }
 
     #[test]

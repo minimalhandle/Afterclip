@@ -326,9 +326,11 @@ kbd { padding: 1px 6px; border-radius: 5px; background: var(--surface-2); font: 
 .page-controls { justify-content: space-between; gap: 8px; margin: 8px 0; }
 #library-page { padding-inline: 12px; }
 #editor-search, #editor-pages { margin-inline: 10px; }
+#editor-search { width: calc(100% - 20px); }
 .trim-options { gap: 10px; margin: 6px 0 10px; }
 .trim-options label { white-space: nowrap; }
 .trim-options input[type=number] { width: 7em; }
+.trim-options select { width: auto; }
 .timeline-head .total { color: var(--muted); font-variant-numeric: tabular-nums; }
 .timeline-head .note { margin: 0; flex: 1; min-width: 0; user-select: text; }
 .segments { display: flex; gap: 8px; overflow-x: auto; min-height: 96px; padding-bottom: 4px; }
