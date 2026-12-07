@@ -2672,6 +2672,8 @@ refresh().then((state) => {
   settings = state.settings;
   renderStatus();
   fillForm();
+  // The first refresh drew it before there were settings to ask about.
+  renderUsageOffer();
   updateLiveViews();
   renderSectionList();
   api.invoke('display-info').then((d) => {
