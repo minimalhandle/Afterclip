@@ -5,16 +5,17 @@ update itself. Each version starts with `## ` and its number. Lines that start w
 
 ## 1.9.1
 
-- Discord, Spotify, Steam, Teams, game launchers and video players no longer count as games when they fill the screen, so they don't start a game session or get captured as one. To capture one anyway, add it in Settings > Games with Browse.
+- Discord, Slack, Teams, Zoom, WhatsApp, Telegram, Spotify, Steam, game launchers such as Epic, Battle.net, EA, Ubisoft Connect and GOG Galaxy, OBS, and more video players no longer count as games when they fill the screen, so they don't start a game session or get captured as one. To capture one anyway, add it in Settings > Games with Browse.
+- Keep tagged clips in Settings > Clips and sharing is saved as soon as you switch it, not only with your next other change.
+- Find overlapping clips shows each clip's own length again, instead of always the whole buffer.
+- A long list in Find overlapping clips no longer widens View all and hides the sort and favourites controls.
+- The question about sending usage counts appears the first time the panel opens, not only after it next refreshes.
+- The level meters in Settings > Audio, the capture card meter in Settings > Video and the Clip loud moments meter in Settings > Controls no longer stay part full after you leave them.
 - The Replay memory budget setting in Settings > Video no longer squeezes its description into a narrow column.
 - In the editor, Hold last frame no longer covers the Segment speed choice, and the search box fits inside the clip list.
-- Keep tagged clips in Settings > Clips and sharing is saved as soon as you switch it, not only with your next other change.
-- Find overlapping clips shows each clip's own length again, instead of always the whole buffer. A long list no longer widens View all and hides the sort and favourites controls.
-- The question about sending usage counts appears the first time the panel opens, not only after it next refreshes.
-- The dropdowns in the Tools window show their arrows again.
-- The level meters in Settings > Audio, and the capture card meter in Settings > Video, no longer stay part full after you leave them.
 - In Edit and share, the Crop position slider no longer runs under Pin a region, and the Privacy edits controls fit on one line with their note below.
 - In Marker highlights, each checkbox sits beside its marker instead of stretching across the row, and the Before and After boxes are narrower.
+- The dropdowns in the Tools window show their arrows again.
 
 ## 1.9.0
 
