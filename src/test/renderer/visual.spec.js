@@ -21,9 +21,66 @@ async function fitHeight(page, selector) {
   await page.locator(selector).evaluate((e) => { e.scrollTop = 0; document.scrollingElement.scrollTop = 0; });
 }
 
+/**
+ * Controls that overlap each other, or stick out of the box that clips them, which a screenshot can't be trusted
+ * to show: a few pixels of overlap are easy to miss when accepting a new look.
+ */
+function layoutProblems() {
+  const name = (e) => `${e.tagName.toLowerCase()}${e.id ? `#${e.id}` : ''}${e.id ? '' : ` "${(e.textContent || e.getAttribute('aria-label') || e.placeholder || '').trim().slice(0, 30)}"`}`;
+  const shown = (e) => {
+    const r = e.getBoundingClientRect();
+    if (r.width < 2 || r.height < 2) return false;
+    for (let a = e; a; a = a.parentElement) {
+      const s = getComputedStyle(a);
+      if (s.visibility === 'hidden' || s.display === 'none' || Number(s.opacity) === 0) return false;
+    }
+    return true;
+  };
+  // Menus, banners and the buttons on a thumbnail are positioned over other things on purpose.
+  const placedOnTop = (e, other) => {
+    for (let a = e; a && !a.contains(other); a = a.parentElement) {
+      if (['absolute', 'fixed', 'sticky'].includes(getComputedStyle(a).position)) return true;
+    }
+    return false;
+  };
+  // The part of a control that can be seen: a list that scrolls cuts off what's scrolled out of it.
+  const seen = (e) => {
+    let { left, top, right, bottom } = e.getBoundingClientRect();
+    for (let a = e.parentElement; a; a = a.parentElement) {
+      const s = getComputedStyle(a);
+      if (s.overflowX === 'visible' && s.overflowY === 'visible') continue;
+      const box = a.getBoundingClientRect();
+      [left, top, right, bottom] = [Math.max(left, box.left), Math.max(top, box.top), Math.min(right, box.right), Math.min(bottom, box.bottom)];
+    }
+    return { left, top, right, bottom };
+  };
+  const controls = [...document.querySelectorAll('button, input:not([type=hidden]), select, textarea, label')].filter(shown);
+  const problems = [];
+  for (let i = 0; i < controls.length; i++) {
+    for (let j = i + 1; j < controls.length; j++) {
+      const [a, b] = [controls[i], controls[j]];
+      if (a.contains(b) || b.contains(a) || placedOnTop(a, b) || placedOnTop(b, a)) continue;
+      const [p, q] = [seen(a), seen(b)];
+      const x = Math.min(p.right, q.right) - Math.max(p.left, q.left);
+      const y = Math.min(p.bottom, q.bottom) - Math.max(p.top, q.top);
+      if (x > 2 && y > 2) problems.push(`${name(a)} overlaps ${name(b)} by ${Math.round(x)}×${Math.round(y)}`);
+    }
+    const e = controls[i];
+    const r = e.getBoundingClientRect();
+    for (let a = e.parentElement; a && a !== document.body; a = a.parentElement) {
+      if (getComputedStyle(a).overflowX === 'visible') continue;
+      const box = a.getBoundingClientRect();
+      if (r.right > box.right + 1 || r.left < box.left - 1) problems.push(`${name(e)} sticks out of ${name(a)} by ${Math.round(Math.max(r.right - box.right, box.left - r.left))}px`);
+      break;
+    }
+  }
+  return problems;
+}
+
 const shot = async (page, name, options = {}) => {
   // Fonts, images and the last layout settle before the shot.
   await page.evaluate(() => document.fonts.ready);
+  expect.soft(await page.evaluate(layoutProblems), 'overlapping or cut-off controls').toEqual([]);
   // The mouse is left where the last click was, which can be over a thumbnail it then scrubs.
   await page.mouse.move(0, 0);
   // Set from a script, as the pages' security policy blocks the style sheet Playwright's own style option adds.

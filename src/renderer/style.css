@@ -418,11 +418,11 @@ kbd { padding: 1px 6px; border-radius: 5px; background: var(--surface-2); font: 
 /* Library reel and overlapping clips */
 .library-actions { gap: 6px; }
 .library-actions .small { flex: 1; }
-.overlaps { display: grid; gap: 6px; padding: 8px; border-radius: var(--r-s); background: var(--surface-2); font-size: 12px; }
+.overlaps { display: grid; grid-template-columns: minmax(0, 1fr); gap: 6px; padding: 8px; border-radius: var(--r-s); background: var(--surface-2); font-size: 12px; }
 .overlaps-head { display: flex; align-items: center; gap: 8px; color: var(--muted); }
 .overlaps-head span { flex: 1; }
 .overlap { display: flex; align-items: center; gap: 6px; }
-.overlap-text { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.overlap-text { flex: 1; min-width: 0; }
 .overlaps .small { background: var(--surface-3); }
 
 /* Editor waveform */

@@ -46,7 +46,7 @@ or missing file, as well as on its own checks.
 | `share.spec.js` | Edit and share: trimming, tracks, vertical copy and layout, recipes, Send to Discord and channels, upload, compress, angles, timed blur and bleep edits, bookmarks, marker highlights, the phone link, webcam export, drafts and closing. |
 | `studio.spec.js` | Tools: batch export, replay recovery, interrupted recordings, import and watched folder, audio setup check, backup and restore, archiving, the capture performance report and baseline, and capture history. |
 | `replay.spec.js` | The instant replay window plays the replay and closes. |
-| `visual.spec.js` | Screenshots of every panel view, settings section, the editor, every Edit and share option, Tools and instant replay, compared with saved baselines. |
+| `visual.spec.js` | Screenshots of every panel view, settings section, the editor, every Edit and share option, Tools and instant replay, compared with saved baselines. Before each one, it checks that no control overlaps another or sticks out of the box around it, apart from menus, banners and thumbnail buttons, which sit on top on purpose. |
 | `inventory.spec.js` | Every control in the pages is used by a test, and this page lists every suite and test command. |
 
 ### Screenshots
