@@ -180,7 +180,7 @@ function installAfterclipMock(config) {
     'render-clip': () => 'C:\\Afterclip test\\Clips\\Redacted.mp4',
     'export-angles': () => 'C:\\Afterclip test\\Clips\\Angles.mp4',
     'export-webcam': () => 'C:\\Afterclip test\\Clips\\Webcam.mp4',
-    'phone-share':() => 'http://192.168.1.20:4469/share/abc',
+    'phone-share': () => 'http://192.168.1.20:4469/share/abc',
     'stop-phone-share': () => null,
     'open-share': () => null,
     'open-editor': () => null,

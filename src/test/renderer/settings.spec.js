@@ -486,6 +486,12 @@ test.describe('Controls', () => {
     await context.grantPermissions(['clipboard-read', 'clipboard-write'], { origin: 'http://tauri.localhost' });
     const page = await openPane(open, 'controls', { settings: { remoteStreamDeck: true }, remote: { on: true, address: 'http://192.168.1.20:4468/?k=abc123' } });
     await expect(page.locator('#remote-details')).toBeVisible();
+    // The address and header hold the key, so they show as dots.
+    await expect(page.locator('#remote-address')).toHaveValue('http://192.168.1.20:4468/?k=abc123');
+    await expect(page.locator('#remote-address')).toHaveAttribute('type', 'password');
+    await expect(page.locator('#shortcut-url')).toHaveValue('http://192.168.1.20:4468');
+    await expect(page.locator('#shortcut-header')).toHaveValue('Bearer abc123');
+    await expect(page.locator('#shortcut-header')).toHaveAttribute('type', 'password');
     await page.click('#copy-remote');
     await expect(page.locator('#save-note')).toHaveText('Address copied. Paste it into the Stream Deck app on the other PC.');
     expect(await page.evaluate(() => navigator.clipboard.readText())).toBe('http://192.168.1.20:4468/?k=abc123');
