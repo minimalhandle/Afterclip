@@ -271,7 +271,10 @@ test.describe('Video', () => {
     await page.click('#capture-preset-save');
     let saved = await nextSave(page);
     expect(saved.capturePresets).toEqual([expect.objectContaining({ name: 'Console', cardFps: 120, captureCardDevice: 'capture-card-1' })]);
+    await resetCalls(page);
     await page.selectOption('#cardFps', '30');
+    // The change saves after a moment, which must land before the preset loads, or it would look like the load.
+    await page.waitForFunction(() => window.__mock.callsTo('save-settings').some((c) => c.cardFps === 30), null, { timeout: 4000 });
     await resetCalls(page);
     await page.selectOption('#capture-preset', 'Console');
     await expect(page.locator('#capture-preset-name')).toHaveValue('Console');
