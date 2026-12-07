@@ -90,7 +90,7 @@ function state() {
       apps: [{ id: 'Voice chat:Chat_Window:voicechat.exe', name: '[voicechat.exe]: Voice chat' }, { id: 'Music:Music_Window:music.exe', name: '[music.exe]: Music' }],
     },
     cameraChoices: [{ id: 'webcam-1', name: 'USB Webcam' }],
-    cardChoices: { cards: [{ id: 'capture-card-1', name: 'Game Capture 4K' }], audio: [{ id: 'capture-card-audio', name: 'Game Capture 4K Audio' }], doubled: null },
+    cardChoices: { cards: [{ id: 'capture-card-1', name: 'Game Capture 4K' }, { id: 'webcam-1', name: 'USB Webcam' }], audio: [{ id: 'capture-card-audio', name: 'Game Capture 4K Audio' }], doubled: null },
     cardModes: [{ width: 3840, height: 2160, fps: 60 }, { width: 2560, height: 1440, fps: 120 }, { width: 1920, height: 1080, fps: 120 }, { width: 1280, height: 720, fps: 60 }],
     captureTargets: {
       ok: true,

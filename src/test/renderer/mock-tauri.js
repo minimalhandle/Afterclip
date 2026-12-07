@@ -137,7 +137,7 @@ function installAfterclipMock(config) {
     'pick-folder': () => 'D:\\Clips',
     'pick-game': () => 'C:\\Games\\Harbor Siege\\HarborSiege.exe',
     'save-diagnostics': () => true,
-    'new-api-key': () => { state.remote = { ...state.remote, address: 'afterclip://192.168.1.20:4468/new-key' }; return state.remote; },
+    'new-api-key': () => { state.remote = { ...state.remote, address: 'http://192.168.1.20:4468/?k=newkey' }; return state.remote; },
     'export-settings': () => true,
     'import-settings': () => false,
     'capture-incidents': () => state.incidents ?? [],
