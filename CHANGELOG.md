@@ -3,6 +3,12 @@
 Afterclip shows the section for its own version after an update, and the release script puts it in the
 update itself. Each version starts with `## ` and its number. Lines that start with `- ` show as a list.
 
+## 1.9.1
+
+- Discord, Spotify, Steam, Teams, game launchers and video players no longer count as games when they fill the screen, so they don't start a game session or get captured as one. To capture one anyway, add it in Settings > Games with Browse.
+- The Replay memory budget setting in Settings > Video no longer squeezes its description into a narrow column.
+- In the editor, Hold last frame no longer covers the Segment speed choice, and the search box fits inside the clip list.
+
 ## 1.9.0
 
 - Privacy pause: a new eye button beside the mic on the home panel, Pause capture for privacy in the tray menu, or a hotkey you set in Settings > Controls blocks picture and sound until you resume. A running recording gets blank video and silence for that time. The button lights up while capture is paused, and the tray tooltip shows Privacy paused.
