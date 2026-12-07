@@ -50,8 +50,14 @@ const test = base.test.extend({
     await page.route('http://asset.localhost/**', (route) => {
       const wanted = decodeURIComponent(new URL(route.request().url()).pathname.slice(1));
       const asset = wanted.endsWith('.png') ? 'shot.png' : 'clip.mp4';
-      return route.fulfill({ status: 200, contentType: TYPES[path.extname(asset)], body: fs.readFileSync(path.join(fixtures.ASSETS, asset)),
-        headers: { 'Accept-Ranges': 'none' } });
+      const body = fs.readFileSync(path.join(fixtures.ASSETS, asset));
+      // In byte ranges, as Tauri's asset protocol answers, because a video can only seek when it can ask for them.
+      const range = /bytes=(\d*)-(\d*)/.exec(route.request().headers().range ?? '');
+      if (!range) return route.fulfill({ status: 200, contentType: TYPES[path.extname(asset)], body, headers: { 'Accept-Ranges': 'bytes' } });
+      const from = range[1] ? Number(range[1]) : Math.max(0, body.length - Number(range[2]));
+      const to = range[1] && range[2] ? Math.min(Number(range[2]), body.length - 1) : body.length - 1;
+      return route.fulfill({ status: 206, contentType: TYPES[path.extname(asset)], body: body.subarray(from, to + 1),
+        headers: { 'Accept-Ranges': 'bytes', 'Content-Range': `bytes ${from}-${to}/${body.length}` } });
     });
     await page.clock.setFixedTime(fixtures.NOW);
     const open = async (name, changes = {}, { ready = true } = {}) => {

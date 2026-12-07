@@ -26,7 +26,9 @@ module.exports = defineConfig({
     toHaveScreenshot: { maxDiffPixelRatio: 0.01, threshold: 0.2, animations: 'disabled', caret: 'hide', scale: 'css' },
   },
   use: {
+    // Edge, because WebView2, which shows Afterclip's windows, is Edge. Playwright's own Chromium can't play H.264.
     browserName: 'chromium',
+    channel: process.env.AFTERCLIP_BROWSER ?? 'msedge',
     locale: 'en-GB',
     timezoneId: 'UTC',
     colorScheme: 'dark',

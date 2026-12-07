@@ -19,7 +19,8 @@ const PAGES = { 'index.html': ['app.js', 'screenshot-search.js'], 'editor.html':
 function invokedChannels() {
   const found = new Set();
   for (const source of Object.values(scripts)) {
-    for (const [, channel] of source.matchAll(/\binvoke\(\s*'([a-z0-9-]+)'/g)) found.add(channel);
+    // share-extras.js sends some through runEdit(command, …).
+    for (const [, channel] of source.matchAll(/\b(?:invoke|runEdit)\(\s*'([a-z0-9-]+)'/g)) found.add(channel);
   }
   return [...found].sort();
 }
