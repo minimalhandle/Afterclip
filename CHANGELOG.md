@@ -3,6 +3,12 @@
 Afterclip shows the section for its own version after an update, and the release script puts it in the
 update itself. Each version starts with `## ` and its number. Lines that start with `- ` show as a list.
 
+## 1.9.2
+
+- Afterclip detects fullscreen Veyra again and follows its audio through your mixer. It uses Windows Graphics Capture for Veyra when available and falls back to the monitor if it cannot get a picture and Capture privacy allows it.
+- Game audio capture starts when a game is detected and stops when it closes, so Afterclip no longer keeps retrying game audio on the desktop.
+- Capture interruption history includes the Windows exit code when the capture engine closes unexpectedly and Windows reports a code.
+
 ## 1.9.1
 
 - Discord, Slack, Teams, Zoom, WhatsApp, Telegram, Spotify, Steam, game launchers such as Epic, Battle.net, EA, Ubisoft Connect and GOG Galaxy, OBS, and more video players no longer count as games when they fill the screen, so they don't start a game session or get captured as one. To capture one anyway, add it in Settings > Games with Browse.
