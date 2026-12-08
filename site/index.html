@@ -469,35 +469,15 @@
 </footer>
 
 <script>
-  // Show the latest GitHub release in the hero badge, and point the Download buttons straight at its installer.
-  // Without it, the badge just says "Free for Windows" and the buttons open the release page.
-  (function () {
-    var KEY = 'afterclip-release-2', MAX_AGE = 60 * 60 * 1000;
-    var DOWNLOADS = 'https://github.com/minimalhandle/Afterclip/releases/download/';
-    function show(r) {
-      var v = String(r.tag || '').replace(/^v/i, '');
-      if (!/^\d+(\.\d+)*$/.test(v)) return;
-      document.getElementById('version-num').textContent = ' · Version ' + v;
-      if (/^https:\/\/github\.com\//.test(r.url)) document.getElementById('version').href = r.url;
-      if (typeof r.installer === 'string' && r.installer.indexOf(DOWNLOADS) === 0) {
-        var links = document.querySelectorAll('a[data-installer]');
-        for (var i = 0; i < links.length; i++) links[i].href = r.installer;
-      }
-    }
-    try {
-      var cached = JSON.parse(localStorage.getItem(KEY) || 'null');
-      if (cached && Date.now() - cached.at < MAX_AGE) return show(cached);
-    } catch (e) {}
-    fetch('https://api.github.com/repos/minimalhandle/Afterclip/releases/latest', { headers: { Accept: 'application/vnd.github+json' } })
-      .then(function (res) { if (!res.ok) throw new Error(res.status); return res.json(); })
-      .then(function (d) {
-        var setup = (d.assets || []).filter(function (a) { return /_x64-setup\.exe$/i.test(a.name || ''); })[0];
-        var r = { tag: d.tag_name, url: d.html_url, installer: setup ? setup.browser_download_url : '', at: Date.now() };
-        show(r);
-        try { localStorage.setItem(KEY, JSON.stringify(r)); } catch (e) {}
-      })
-      .catch(function () {});
-  })();
+  fetch('/release')
+    .then(response => response.ok ? response.json() : null)
+    .then(release => {
+      if (!release) return;
+      document.getElementById('version-num').textContent = ' · Version ' + release.version;
+      document.getElementById('version').href = release.url;
+      for (const link of document.querySelectorAll('a[data-installer]')) link.href = release.installer;
+    })
+    .catch(() => {});
 </script>
 </body>
 </html>
