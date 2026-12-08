@@ -42,7 +42,7 @@ The glass card at the top of the panel shows your buffer. The timer shows how mu
 
 ### Automatic game capture
 
-Afterclip spots exclusive and borderless fullscreen games by itself and hooks them directly. A game you add under **Settings > Games** is captured even when it plays in a window. Until the hook connects, or if it fails, it records that game's monitor so you still have footage. Without a game, it records your primary monitor, or with **Only buffer during games** on, it stops the buffer until a game opens, to free memory and GPU on the desktop. New installs have it on, and start at **Medium** quality (1080p at 60 fps, 20 Mbps), which is light on the GPU and needs about half the memory of High.
+Afterclip automatically detects exclusive and borderless fullscreen games. A game you add under **Settings > Games** is captured even when it plays in a window. Afterclip tries to hook games directly and uses Windows Graphics Capture for Veyra when available. While direct capture is starting or unavailable, Afterclip records the game's monitor when Capture privacy allows it. Without a game, it records your primary monitor, or with **Only buffer during games** on, it stops the buffer until a game opens, to free memory and GPU on the desktop. New installs have it on, and start at **Medium** quality (1080p at 60 fps, 20 Mbps), which is light on the GPU and needs about half the memory of High.
 
 In **Settings > Video**, **PC capture target** pins Afterclip to a monitor, window, or region of a monitor. Region coordinates are pixels from that monitor’s top-left corner. Use **Watch instant replay** on the home panel or assign its hotkey under **Controls** to open a temporary ten-second replay in a floating window.
 
@@ -88,7 +88,7 @@ Open a saved recording in **Edit and share**, then choose **Marker highlights**.
 
 ### Audio that stays separate
 
-- **Game audio** follows the game to whichever device or mixer channel it plays through, including Voicemeeter and SleekMeeter.
+- **Game audio** starts when Afterclip detects a game and stops when it closes. It follows the game to whichever device or mixer channel it plays through, including Voicemeeter and Sleekmeeter.
 - **Any source** can be an output, an input, or a single app such as Discord.
 - **Separate tracks:** put each source in the main mix, on its own track (up to 5), or both. Own tracks survive trimming and merging, and are named after their sources, such as Discord, so video editors show the names instead of Track 2.
 - **Live control:** every source has a volume slider up to 200% that applies straight away, plus a level meter.
@@ -127,7 +127,7 @@ Open **View all**, choose **Screenshots**, and type text visible in a screenshot
 - **Library backup:** save a ZIP with media, favourites, tags and drafts to another drive or NAS. Restore it into the configured save location, preserving timestamps and updating draft paths. A restore stops if a destination file already exists.
 - **Automatic media archiving** moves older clips, recordings and screenshots to a second drive or network share after the number of days you choose. Older items stay in the library and show whether the archive is online. **Bring back to this PC** returns an item to the active save location and keeps it there. Automatic transfers start while you are out of games and full recordings.
 - **Capture performance report** takes a five-second sample of capture CPU, memory, skipped frames and writes, then times a temporary replay save. Choose **Save latest as baseline** to keep a result, including its build version, and compare it side by side with a later run.
-- **Capture interruption history** shows when Afterclip detected signal loss, switched from a game hook to monitor capture, changed encoders, or recovered from a capture error.
+- **Capture interruption history** shows signal loss, switches to monitor capture, encoder changes, and capture errors. Unexpected engine exits include the Windows exit code when available.
 
 ### Settings for each game
 

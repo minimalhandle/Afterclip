@@ -5,6 +5,7 @@ use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
+use std::os::windows::io::AsRawHandle;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
@@ -13,6 +14,8 @@ use std::sync::mpsc::{channel, Sender};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
+use windows::Win32::Foundation::HANDLE;
+use windows::Win32::System::Threading::WaitForSingleObject;
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 pub const COMPRESS_TARGET_BYTES: u64 = 100_000_000;
@@ -389,20 +392,30 @@ impl Engine {
     }
 
     fn on_exit(&self, generation: u64) {
-        {
+        let exit_code = {
             let mut running = self.running.lock().unwrap();
-            if running.as_ref().map(|r| r.generation) != Some(generation) {
+            let Some(engine) = running.as_mut().filter(|r| r.generation == generation) else {
                 return;
-            }
+            };
+            // The pipe can close just before Windows records the process's exit status.
+            // A broken pipe can also leave a process alive, so keep the wait bounded.
+            unsafe { WaitForSingleObject(HANDLE(engine.child.as_raw_handle()), 100) };
+            let code = engine.child.try_wait().ok().flatten().and_then(|status| status.code());
             *running = None;
-        }
+            code
+        };
         self.pending.lock().unwrap().clear();
         if !self.stopping.load(Ordering::SeqCst) {
             self.recording_file.lock().unwrap().take();
             self.update(|s| {
                 s.state = "error";
-                s.message = Some("Capture engine exited unexpectedly".into());
+                s.message = Some(match exit_code {
+                    Some(code) => format!("Capture engine exited unexpectedly (Windows exit code {:#010x})", code as u32),
+                    None => "Capture engine disconnected unexpectedly".into(),
+                });
                 s.buffering = false;
+                s.buffering_since = None;
+                s.buffer_on_disk = false;
                 s.recording = false;
                 s.recording_only = false;
                 s.recording_paused = false;
@@ -1533,7 +1546,7 @@ impl Engine {
 
     /// Stops trying to hook the game, which goes on recording its monitor. `exe` says which game, for the log.
     pub fn stop_hooking(&self, exe: &str) -> Result<(), String> {
-        let reason = format!("{exe} kept refusing the hook, so its monitor is recorded until it opens again");
+        let reason = format!("{exe} did not produce video, so its monitor is recorded until it opens again");
         self.rpc("gameOff", json!({ "reason": reason })).map(|_| ())
     }
 
@@ -1548,7 +1561,13 @@ impl Engine {
     pub fn capture_app(&self, app: &FullscreenApp) -> Result<(), String> {
         self.rpc("display", json!({ "hasOrigin": true, "x": app.monitor_left, "y": app.monitor_top }))?;
         self.set_display_visible(true)?;
-        self.rpc("game", json!({ "window": window_match(app), "pid": app.pid, "privacy": self.privacy_for(&app.exe) })).map(|_| ())
+        self.rpc("game", json!({
+            "window": window_match(app),
+            "pid": app.pid,
+            "privacy": self.privacy_for(&app.exe),
+            // Veyra presents a processed window. Capture it through Windows without injecting a game hook.
+            "preferWindowCapture": app.exe.eq_ignore_ascii_case("veyra_qml_ui.exe"),
+        })).map(|_| ())
     }
 
     pub fn privacy_for(&self, exe: &str) -> bool {

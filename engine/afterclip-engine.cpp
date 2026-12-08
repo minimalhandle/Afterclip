@@ -52,12 +52,14 @@ const int KEYFRAME_SECONDS = 1;
 const int MAIN_AUDIO_KBPS = 320;
 const int EXTRA_AUDIO_KBPS = 192;
 const int MAX_AUDIO_TRACKS = 6; // What libobs supports, including the main mix.
+const int WINDOWS_GRAPHICS_CAPTURE = 2; // win-capture's window_capture method.
 
 std::mutex g_writeLock;
 FILE *g_log = nullptr;
 
 obs_scene_t *g_scene = nullptr;
 obs_source_t *g_display = nullptr, *g_game = nullptr, *g_card = nullptr, *g_camera = nullptr;
+obs_source_t *g_gameWindow = nullptr;
 std::vector<obs_source_t *> g_audioSources;
 std::vector<obs_source_t *> g_micSources; // The ones the mute key controls. g_audioSources owns them.
 std::vector<obs_source_t *> g_sourceByIndex; // By position in the settings list, with null for any that failed.
@@ -75,9 +77,12 @@ bool g_metersOn = false;
 os_cpu_usage_info_t *g_cpuInfo = nullptr;
 std::string g_stagingDir;
 obs_source_t *g_gameAudio = nullptr; // Also in g_audioSources, which owns it.
+uint32_t g_gameAudioChannel = 0; // The reserved output channel, even when no game is open.
 uint32_t g_gameAudioTrackBit = 0;
+float g_gameAudioVolume = 1.0f;
 std::string g_gameAudioWindow;
 obs_sceneitem_t *g_displayItem = nullptr, *g_gameItem = nullptr, *g_cardItem = nullptr, *g_cameraItem = nullptr;
+obs_sceneitem_t *g_gameWindowItem = nullptr;
 struct CaptureRegion { int x, y, width, height; };
 CaptureRegion g_region{};
 bool g_regionTick = false;
@@ -104,14 +109,21 @@ obs_sceneitem_t *g_privacyItem = nullptr;
 std::atomic<DWORD> g_privatePid{0};
 bool g_noMonitorFallback = false;
 
+bool gamePictureReady()
+{
+	auto ready = [](obs_source_t *source, obs_sceneitem_t *item) {
+		return item && obs_sceneitem_visible(item) && obs_source_get_width(source) > 0;
+	};
+	return ready(g_game, g_gameItem) || ready(g_gameWindow, g_gameWindowItem);
+}
+
 void privacyTick(void *, float)
 {
 	const DWORD target = g_privatePid.load();
 	DWORD foreground = 0;
 	if (target)
 		GetWindowThreadProcessId(GetForegroundWindow(), &foreground);
-	const bool hooked = g_game && obs_sceneitem_visible(g_gameItem) && obs_source_get_width(g_game) > 0;
-	const bool block = !hooked || (target && foreground != target);
+	const bool block = !gamePictureReady() || (target && foreground != target);
 	if (obs_sceneitem_visible(g_privacyItem) != block)
 		obs_sceneitem_set_visible(g_privacyItem, block);
 }
@@ -469,7 +481,7 @@ void layoutGame(bool cameraShowing)
 		obs_sceneitem_get_bounds(g_cameraItem, &bounds);
 		top = pos.y + bounds.y;
 	}
-	for (obs_sceneitem_t *item : {g_displayItem, g_gameItem, g_captureCardItem}) {
+	for (obs_sceneitem_t *item : {g_displayItem, g_gameItem, g_gameWindowItem, g_captureCardItem}) {
 		if (!item)
 			continue;
 		if (g_vertical)
@@ -482,6 +494,54 @@ void layoutGame(bool cameraShowing)
 obs_source_t *createSource(const char *kind, const char *name, obs_data_t *settings = nullptr)
 {
 	return obs_source_create(kind, name, settings, nullptr);
+}
+
+bool canCaptureGameWindow()
+{
+	if (!g_gameWindowItem)
+		return false;
+	obs_properties_t *props = obs_source_properties(g_gameWindow);
+	obs_property_t *methods = props ? obs_properties_get(props, "method") : nullptr;
+	bool supported = false;
+	for (size_t i = 0; methods && i < obs_property_list_item_count(methods); i++) {
+		if (obs_property_list_item_int(methods, i) == WINDOWS_GRAPHICS_CAPTURE) {
+			supported = !obs_property_list_item_disabled(methods, i);
+			break;
+		}
+	}
+	obs_properties_destroy(props);
+	return supported;
+}
+
+void aimGamePicture(const char *window, bool preferWindowCapture)
+{
+	const bool captureWindow = preferWindowCapture && canCaptureGameWindow();
+	obs_source_t *source = captureWindow ? g_gameWindow : g_game;
+	obs_sceneitem_t *item = captureWindow ? g_gameWindowItem : g_gameItem;
+	obs_sceneitem_t *other = captureWindow ? g_gameItem : g_gameWindowItem;
+	if (other)
+		obs_sceneitem_set_visible(other, false);
+	if (!item)
+		return;
+
+	obs_data_t *settings = obs_data_create();
+	obs_data_set_string(settings, "window", window);
+	obs_data_set_int(settings, "priority", 2); // Match by exe if the title changes.
+	if (captureWindow) {
+		obs_data_set_int(settings, "method", WINDOWS_GRAPHICS_CAPTURE);
+		obs_data_set_bool(settings, "client_area", true);
+		obs_data_set_bool(settings, "cursor", true);
+		obs_data_set_bool(settings, "capture_audio", false);
+	} else {
+		obs_data_set_string(settings, "capture_mode", "window");
+		// Keep the game from copying frames faster than the recording needs them.
+		obs_data_set_bool(settings, "limit_framerate", true);
+		obs_data_set_bool(settings, "capture_cursor", true);
+		obs_data_set_bool(settings, "anti_cheat_hook", true);
+	}
+	obs_source_update(source, settings);
+	obs_data_release(settings);
+	obs_sceneitem_set_visible(item, true);
 }
 
 /** Aims display capture at the monitor whose origin is x,y, or at the primary monitor when hasOrigin is false. */
@@ -724,6 +784,16 @@ void onMeter(void *param, const float[MAX_AUDIO_CHANNELS], const float peak[MAX_
 	meter->updatedNs.store(os_gettime_ns());
 }
 
+void addMeter(obs_source_t *source, int index)
+{
+	auto meter = std::make_unique<Meter>();
+	meter->index = index;
+	meter->volmeter = obs_volmeter_create(OBS_FADER_LOG);
+	obs_volmeter_add_callback(meter->volmeter, onMeter, meter.get());
+	obs_volmeter_attach_source(meter->volmeter, source);
+	g_meters.push_back(std::move(meter));
+}
+
 /** Meters only attach while someone is looking at them, so they cost nothing during play. */
 void setMeters(bool on)
 {
@@ -738,21 +808,68 @@ void setMeters(bool on)
 		g_meters.clear();
 		return;
 	}
-	auto add = [](obs_source_t *source, int index) {
-		auto meter = std::make_unique<Meter>();
-		meter->index = index;
-		meter->volmeter = obs_volmeter_create(OBS_FADER_LOG);
-		obs_volmeter_add_callback(meter->volmeter, onMeter, meter.get());
-		obs_volmeter_attach_source(meter->volmeter, source);
-		g_meters.push_back(std::move(meter));
-	};
 	for (size_t i = 0; i < g_sourceByIndex.size(); i++)
 		if (g_sourceByIndex[i])
-			add(g_sourceByIndex[i], (int)i);
+			addMeter(g_sourceByIndex[i], (int)i);
 	if (g_gameAudio)
-		add(g_gameAudio, GAME_AUDIO_INDEX);
+		addMeter(g_gameAudio, GAME_AUDIO_INDEX);
 	if (g_cardSound)
-		add(g_cardSound, CARD_AUDIO_INDEX);
+		addMeter(g_cardSound, CARD_AUDIO_INDEX);
+}
+
+bool setGameAudio(const std::string &window, bool mix)
+{
+	if (!g_gameAudioChannel)
+		return true;
+
+	auto &source = g_audioSources[g_gameAudioChannel - 1];
+	if (window.empty()) {
+		if (!source)
+			return true;
+		const auto meter = std::find_if(g_meters.begin(), g_meters.end(),
+						[](const auto &item) { return item->index == GAME_AUDIO_INDEX; });
+		if (meter != g_meters.end()) {
+			obs_volmeter_remove_callback((*meter)->volmeter, onMeter, meter->get());
+			obs_volmeter_destroy((*meter)->volmeter);
+			g_meters.erase(meter);
+		}
+		obs_source_set_audio_mixers(source, 0);
+		obs_set_output_source(g_gameAudioChannel, nullptr);
+		obs_source_release(source);
+		source = g_gameAudio = nullptr;
+		g_gameAudioWindow.clear();
+		return true;
+	}
+
+	const uint32_t mixers = (mix ? 1u : 0u) | g_gameAudioTrackBit;
+	if (window == g_gameAudioWindow) {
+		obs_source_set_audio_mixers(source, mixers);
+		return true;
+	}
+
+	obs_data_t *settings = obs_data_create();
+	obs_data_set_string(settings, "window", window.c_str());
+	obs_data_set_int(settings, "priority", 2); // Match by exe, so a changing title keeps capturing.
+	if (source) {
+		obs_source_set_audio_mixers(source, mixers);
+		obs_source_update(source, settings);
+	} else {
+		source = createSource("wasapi_process_output_capture", "Game Audio", settings);
+		if (source) {
+			g_gameAudio = source;
+			obs_source_set_audio_mixers(source, mixers);
+			obs_source_set_volume(source, g_gameAudioVolume);
+			if (!g_capturePrivate)
+				obs_set_output_source(g_gameAudioChannel, source);
+			if (g_metersOn)
+				addMeter(source, GAME_AUDIO_INDEX);
+		}
+	}
+	obs_data_release(settings);
+	if (!source)
+		return false;
+	g_gameAudioWindow = window;
+	return true;
 }
 
 void addStats(obs_data_t *reply)
@@ -828,18 +945,14 @@ int createAudioSources(obs_data_t *c)
 	}
 	obs_data_array_release(list);
 
-	// Silent until the game is known. It records one process, so it works wherever that process is routed.
+	// Reserve a track and output channel ahead of time. WASAPI starts looking for the window as soon
+	// as its source is created, so wait until the watcher has found a game.
 	if (obs_data_get_bool(c, "gameAudio")) {
-		obs_source_t *source = createSource("wasapi_process_output_capture", "Game Audio");
-		if (source) {
-			if (obs_data_get_bool(c, "gameAudioOwnTrack") && tracks < MAX_AUDIO_TRACKS)
-				g_gameAudioTrackBit = 1u << tracks++;
-			obs_source_set_audio_mixers(source, 0);
-			obs_source_set_volume(source, (float)obs_data_get_double(c, "gameAudioVolume"));
-			g_gameAudio = source;
-			g_audioSources.push_back(source);
-			obs_set_output_source((uint32_t)g_audioSources.size(), source);
-		}
+		if (obs_data_get_bool(c, "gameAudioOwnTrack") && tracks < MAX_AUDIO_TRACKS)
+			g_gameAudioTrackBit = 1u << tracks++;
+		g_gameAudioVolume = (float)obs_data_get_double(c, "gameAudioVolume");
+		g_audioSources.push_back(nullptr);
+		g_gameAudioChannel = (uint32_t)g_audioSources.size();
 	}
 	return tracks;
 }
@@ -1514,6 +1627,13 @@ bool cmdStart(obs_data_t *c, obs_data_t *reply, std::string &error)
 		g_gameItem = obs_scene_add(g_scene, g_game);
 		fitToCanvas(g_gameItem, width, height);
 		obs_sceneitem_set_visible(g_gameItem, false);
+
+		g_gameWindow = createSource("window_capture", "Game Window");
+		if (g_gameWindow) {
+			g_gameWindowItem = obs_scene_add(g_scene, g_gameWindow);
+			obs_sceneitem_set_visible(g_gameWindowItem, false);
+			fitToCanvas(g_gameWindowItem, width, height);
+		}
 	}
 	obs_data_t *camera = obs_data_get_obj(c, "camera");
 	// A device can only be opened once, so a card also chosen as the webcam is only the card.
@@ -1786,6 +1906,8 @@ void shutdownAll()
 		obs_sceneitem_remove(g_displayItem);
 	if (g_gameItem)
 		obs_sceneitem_remove(g_gameItem);
+	if (g_gameWindowItem)
+		obs_sceneitem_remove(g_gameWindowItem);
 	if (g_cardItem)
 		obs_sceneitem_remove(g_cardItem);
 	if (g_cameraItem)
@@ -1802,6 +1924,7 @@ void shutdownAll()
 		obs_encoder_release(encoder);
 	obs_source_release(g_display);
 	obs_source_release(g_game);
+	obs_source_release(g_gameWindow);
 	for (obs_source_t *source : g_audioSources)
 		obs_source_release(source);
 	obs_source_release(g_card);
@@ -2134,19 +2257,7 @@ bool handle(const std::string &line)
 		g_privatePid.store(obs_data_get_bool(c, "privacy") ? (DWORD)obs_data_get_int(c, "pid") : 0);
 	} else if (cmd == "game") {
 		g_privatePid.store(obs_data_get_bool(c, "privacy") ? (DWORD)obs_data_get_int(c, "pid") : 0);
-		if (g_game) {
-			obs_data_t *s = obs_data_create();
-			obs_data_set_string(s, "capture_mode", "window");
-			// Copy game frames only at capture's frame rate: a 240 fps game isn't slowed by copying frames nobody uses.
-			obs_data_set_bool(s, "limit_framerate", true);
-			obs_data_set_string(s, "window", obs_data_get_string(c, "window"));
-			obs_data_set_int(s, "priority", 2); // Match by exe, so a changing window title stays hooked.
-			obs_data_set_bool(s, "capture_cursor", true);
-			obs_data_set_bool(s, "anti_cheat_hook", true);
-			obs_source_update(g_game, s);
-			obs_data_release(s);
-			obs_sceneitem_set_visible(g_gameItem, true);
-		}
+		aimGamePicture(obs_data_get_string(c, "window"), obs_data_get_bool(c, "preferWindowCapture"));
 	} else if (cmd == "cleanMic") {
 		const bool on = obs_data_get_bool(c, "on");
 		for (obs_source_t *filter : g_cleanFilters)
@@ -2155,12 +2266,15 @@ bool handle(const std::string &line)
 		obs_data_set_int(reply, "filters", (long long)g_cleanFilters.size());
 	} else if (cmd == "volume") {
 		const int index = (int)obs_data_get_int(c, "index");
+		const float volume = (float)obs_data_get_double(c, "volume");
+		if (index == GAME_AUDIO_INDEX)
+			g_gameAudioVolume = volume;
 		obs_source_t *source = index == GAME_AUDIO_INDEX ? g_gameAudio
 				       : index == CARD_AUDIO_INDEX ? g_cardSound
 				       : index >= 0 && index < (int)g_sourceByIndex.size() ? g_sourceByIndex[index]
 											   : nullptr;
 		if (source)
-			obs_source_set_volume(source, (float)obs_data_get_double(c, "volume"));
+			obs_source_set_volume(source, volume);
 	} else if (cmd == "meters") {
 		setMeters(obs_data_get_bool(c, "on"));
 	} else if (cmd == "levels") {
@@ -2173,6 +2287,13 @@ bool handle(const std::string &line)
 			const bool fresh = now - meter->updatedNs.load() < 400000000ULL;
 			const float peak = meter->peak.load();
 			obs_data_set_double(item, "db", fresh && peak > -100.0f ? peak : -100.0);
+			obs_data_array_push_back(levels, item);
+			obs_data_release(item);
+		}
+		if (g_metersOn && g_gameAudioChannel && !g_gameAudio) {
+			obs_data_t *item = obs_data_create();
+			obs_data_set_int(item, "index", GAME_AUDIO_INDEX);
+			obs_data_set_double(item, "db", -100.0);
 			obs_data_array_push_back(levels, item);
 			obs_data_release(item);
 		}
@@ -2198,30 +2319,20 @@ bool handle(const std::string &line)
 		blog(LOG_INFO, "Mic mute %s on %d source(s)", muted ? "on" : "off", (int)g_micSources.size());
 		obs_data_set_int(reply, "sources", (long long)g_micSources.size());
 	} else if (cmd == "gameAudio") {
-		if (g_gameAudio) {
-			const std::string window = obs_data_get_string(c, "window");
-			// Only a new window restarts the capture, so changing the mix alone can't drop any sound.
-			if (window != g_gameAudioWindow) {
-				g_gameAudioWindow = window;
-				obs_data_t *s = obs_data_create();
-				obs_data_set_string(s, "window", window.c_str());
-				obs_data_set_int(s, "priority", 2); // Match by exe, so a changing window title keeps capturing.
-				obs_source_update(g_gameAudio, s);
-				obs_data_release(s);
-			}
-			const uint32_t mix = obs_data_get_bool(c, "mix") ? 1u : 0u;
-			obs_source_set_audio_mixers(g_gameAudio, window.empty() ? 0u : (mix | g_gameAudioTrackBit));
-		}
+		ok = setGameAudio(obs_data_get_string(c, "window"), obs_data_get_bool(c, "mix"));
+		if (!ok)
+			error = "Could not create game audio capture";
 	} else if (cmd == "gameOff") {
 		g_privatePid.store(0);
 		if (g_gameItem)
 			obs_sceneitem_set_visible(g_gameItem, false);
+		if (g_gameWindowItem)
+			obs_sceneitem_set_visible(g_gameWindowItem, false);
 		const char *why = obs_data_get_string(c, "reason");
 		if (why && *why)
 			blog(LOG_INFO, "Game capture off: %s", why);
 	} else if (cmd == "hooked") {
-		// An unhooked game capture source reports zero size.
-		obs_data_set_bool(reply, "hooked", g_gameItem && obs_sceneitem_visible(g_gameItem) && obs_source_get_width(g_game) > 0);
+		obs_data_set_bool(reply, "hooked", gamePictureReady());
 	} else {
 		ok = false;
 		error = "Unknown command " + cmd;

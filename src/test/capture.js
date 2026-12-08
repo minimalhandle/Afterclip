@@ -3,6 +3,8 @@
 // for about 20 seconds as a stand-in for a game that can't be hooked, on a non-primary monitor if there is one.
 //   node src/test/capture.js
 const { execFile, spawn } = require('node:child_process');
+const fs = require('node:fs');
+const path = require('node:path');
 const { ffmpeg, sleep, check, finish, waitFor, powershell, startApp } = require('./harness');
 
 function averageColour(file) {
@@ -37,6 +39,8 @@ async function main() {
   let session = await startApp(settings);
   let { api } = session;
   let standIn;
+  const engineLog = () => fs.readFileSync(path.join(session.home, 'engine', 'engine.log'), 'utf8');
+  const gameAudioRetries = () => (engineLog().match(/Retrying \(source: Game Audio\)/g) ?? []).length;
   try {
     await sleep(7000);
     const desktop = await api.clip(4);
@@ -44,6 +48,7 @@ async function main() {
     // A black capture encodes to about 4,0,5, so the bar has to sit well above that.
     check('desktop clip is not black', dc.some((v) => v > 12), `average rgb ${dc.join(',')}`);
     check('starts on primary monitor', (await api.status()).capture.mode === 'desktop');
+    check('game audio does not start before a game is found', !engineLog().includes("'Game Audio'] update settings"));
 
     const target = all.find((m) => !m.primary && m.w > m.h) ?? primary;
     console.log(`  fullscreen stand-in on ${target === primary ? 'primary' : 'another'} monitor`);
@@ -51,6 +56,8 @@ async function main() {
     const mode = async () => (await api.status()).capture.mode;
     await waitFor(async () => (await mode()) !== 'desktop', 10000, 'fullscreen detection');
     check('fullscreen app detected', true, (await api.status()).capture.app);
+    await waitFor(() => /\[win-wasapi: 'Game Audio'\] update settings:\s+executable: powershell\.exe/i.test(engineLog()), 5000, 'game audio assigned to the stand-in');
+    check('game audio starts when the fullscreen app is found', true);
     const settled = await waitFor(async () => { const m = await mode(); return ['fallback', 'game'].includes(m) && m; }, 16000, 'fallback');
     check('falls back when the hook fails', settled === 'fallback', settled);
     await sleep(3000);
@@ -61,7 +68,9 @@ async function main() {
     spawn('taskkill', ['/PID', String(standIn.pid), '/T', '/F'], { stdio: 'ignore' });
     await waitFor(async () => (await mode()) === 'desktop', 8000, 'return to desktop');
     check('returns to primary monitor when closed', true);
+    const retriesAtClose = gameAudioRetries();
     await sleep(3000);
+    check('game audio stops retrying after the game closes', gameAudioRetries() === retriesAtClose);
     const back = await api.clip(2);
     const bc = await averageColour(back.file);
     check('desktop is captured again after', !isMagenta(bc) && bc.some((v) => v > 12), `average rgb ${bc.join(',')}`);

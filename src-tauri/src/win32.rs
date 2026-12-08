@@ -63,7 +63,7 @@ const SHELL_CLASSES: [&str; 4] = ["Progman", "WorkerW", "Shell_TrayWnd", "Shell_
 // capture can't hook most of them anyway. Adding one as a game in Settings still captures it.
 const NOT_GAMES: &[&str] = &[
     "explorer", "chrome", "msedge", "firefox", "brave", "opera", "vivaldi", "arc",
-    "vlc", "mpv", "mpc-hc64", "mpc-be64", "potplayermini64", "wmplayer", "veyra_qml_ui",
+    "vlc", "mpv", "mpc-hc64", "mpc-be64", "potplayermini64", "wmplayer",
     "discord", "discordptb", "discordcanary", "slack", "ms-teams", "teams", "zoom", "whatsapp", "telegram",
     "spotify", "steam", "steamwebhelper", "epicgameslauncher", "battle.net", "eadesktop", "upc", "galaxyclient",
     "obs64",
@@ -1040,6 +1040,12 @@ mod tests {
         assert!(counts_as_game(true, "chrome", true), "unless you added it");
         assert!(!counts_as_game(true, "discord", false), "Discord filling the screen");
         assert!(!counts_as_game(true, "spotify", false), "a music player filling the screen");
+    }
+
+    #[test]
+    fn fullscreen_veyra_is_detected_for_game_audio() {
+        assert!(counts_as_game(true, "veyra_qml_ui", false));
+        assert!(!counts_as_game(false, "veyra_qml_ui", false));
     }
 
     #[test]
