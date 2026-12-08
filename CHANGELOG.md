@@ -5,9 +5,9 @@ update itself. Each version starts with `## ` and its number. Lines that start w
 
 ## 1.9.2
 
-- Afterclip detects fullscreen Veyra again and follows its audio through your mixer. It uses Windows Graphics Capture for Veyra when available and falls back to the monitor if it cannot get a picture and Capture privacy allows it.
-- Game audio capture starts when a game is detected and stops when it closes, so Afterclip no longer keeps retrying game audio on the desktop.
-- Capture interruption history includes the Windows exit code when the capture engine closes unexpectedly and Windows reports a code.
+- Afterclip detects fullscreen Veyra again and follows its audio through your mixer. It captures Veyra through Windows Graphics Capture when available, and records the monitor instead if it can't get a picture and Capture privacy allows it.
+- Game audio capture now starts when a game is detected and stops when it closes, so Afterclip no longer keeps retrying game audio on the desktop.
+- Capture interruption history in Tools includes the Windows exit code when the capture engine closes unexpectedly and Windows reports one.
 
 ## 1.9.1
 
