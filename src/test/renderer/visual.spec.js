@@ -21,6 +21,16 @@ async function fitHeight(page, selector) {
   await page.locator(selector).evaluate((e) => { e.scrollTop = 0; document.scrollingElement.scrollTop = 0; });
 }
 
+// Check the new controls in the full layout before comparing the existing sections with their baselines.
+async function fitSnapshotSections(page, container, separateControls) {
+  const viewport = page.viewportSize();
+  await fitHeight(page, container);
+  expect(await page.evaluate(layoutProblems), 'overlapping or cut-off controls in the full layout').toEqual([]);
+  await page.locator(separateControls).evaluateAll((elements) => elements.forEach((element) => { element.hidden = true; }));
+  await page.setViewportSize(viewport);
+  await fitHeight(page, container);
+}
+
 /**
  * Controls that overlap each other, or stick out of the box that clips them, which a screenshot can't be trusted
  * to show: a few pixels of overlap are easy to miss when accepting a new look.
@@ -202,7 +212,9 @@ test.describe('settings', () => {
       if (pane === 'video') await expect(page.locator('#stat-fps')).toHaveText('60 fps');
       if (pane === 'games') await expect(page.locator('#game-picker .picker-row')).toHaveCount(2);
       if (pane === 'audio') await page.waitForFunction(() => document.querySelector('[data-meter="-1"]')?.style.transform.startsWith('scaleX(0.7'));
-      await fitHeight(page, `.pane[data-pane="${pane}"]`);
+      const container = `.pane[data-pane="${pane}"]`;
+      if (pane === 'video') await fitSnapshotSections(page, container, '.setting:has(#keepSwitchReplay)');
+      else await fitHeight(page, container);
       await shot(page, name);
     });
   }
@@ -252,7 +264,7 @@ test.describe('Tools', () => {
     const page = await open('studio', { studio: { ...fixtures.state().studio, selection: [fixtures.state().media[0].file],
       jobs: [{ id: 1, file: 'C:\\Clips\\Skyline Drift.mp4', recipe: 'Discord small', status: 'failed', detail: 'The clip is missing.' }] } });
     await expect(page.locator('#batch-jobs .studio-job')).toHaveCount(1);
-    await fitHeight(page, '.studio-window');
+    await fitSnapshotSections(page, '.studio-window', '#folder-organizer, #storage-cleanup-preview');
     await shot(page, 'tools');
   });
 
@@ -264,7 +276,7 @@ test.describe('Tools', () => {
     await page.click('#audio-load');
     await page.click('#audio-test');
     await expect(page.locator('#audio-results p')).toHaveCount(2);
-    await fitHeight(page, '.studio-window');
+    await fitSnapshotSections(page, '.studio-window', '#folder-organizer, #storage-cleanup-preview');
     await shot(page, 'tools-reports');
   });
 });

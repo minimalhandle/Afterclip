@@ -64,14 +64,16 @@ pub fn capture_incidents(core: tauri::State<Shared>) -> Value {
 #[tauri::command(async)]
 pub fn session_history(core: tauri::State<Shared>) -> Value {
     let sessions = core.activity.history.lock().unwrap().sessions.clone();
-    let mut times: Vec<f64> = {
-        let mut catalogue = core.catalogue.lock().unwrap();
-        catalogue.entries(&core.engine).filter(|entry| entry.kind == "clip").map(|entry| entry.modified).collect()
-    };
-    times.sort_by(f64::total_cmp);
-    let counted = |session: &Session| {
-        times.partition_point(|t| *t <= session.end_ms) - times.partition_point(|t| *t < session.start_ms)
-    };
-    sessions.iter().map(|session| json!({ "name": session.name, "startMs": session.start_ms, "endMs": session.end_ms,
-        "clips": counted(session) })).collect()
+    let settings = core.settings.lock().unwrap().clone();
+    let mut media = media::list_media(&core);
+    media.sort_by(|a, b| a.mtime.total_cmp(&b.mtime));
+    sessions.iter().map(|session| {
+        let start = media.partition_point(|item| item.mtime < session.start_ms);
+        let end = media.partition_point(|item| item.mtime <= session.end_ms).max(start);
+        let items = &media[start..end];
+        let groups: std::collections::BTreeSet<_> = items.iter().map(media::Media::game_name).collect();
+        let name = if groups.len() == 1 { groups.first().unwrap().to_string() } else { media::source_group(&settings, &session.name) };
+        json!({ "name": name, "startMs": session.start_ms, "endMs": session.end_ms,
+            "clips": items.iter().filter(|item| item.kind == "clip").count() })
+    }).collect()
 }

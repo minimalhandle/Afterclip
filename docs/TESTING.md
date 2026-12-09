@@ -92,6 +92,7 @@ column.
 | Vertical mode | `settings.spec.js` | `cargo test` |
 | Capture cards: settings, audio, volume, own track, HDR, modes | `settings.spec.js`, `panel.spec.js` | `test:hardware` (a real card), `test:ui` (colour card) |
 | Capture card switch, save before switching, presets | `panel.spec.js`, `settings.spec.js` | `test:ui`, `test:hardware` |
+| Keep and save the previous source replay | `panel.spec.js`, `settings.spec.js` | Uses the replay checkpoint path tested by instant replay |
 | Pause when there's no signal | `settings.spec.js`, `visual.spec.js` | `test:hardware` |
 | Webcam in clips, record webcam separately, export webcam video | `settings.spec.js`, `share.spec.js` | `test:ui` |
 | Full-session recording, splitting, recording pause | `panel.spec.js`, `settings.spec.js` | `test:e2e`, `test:ui` |
@@ -109,6 +110,10 @@ column.
 | Screenshots and their text search | `library.spec.js` | `test:ui` |
 | Auto-delete old clips, Keep tagged clips, storage limit | `settings.spec.js` | `cargo test` |
 | View all: search, filters, sorting, paging, favourites, tags, rename | `library.spec.js` | `test:ui` |
+| Shared folder and library groups, with editable names | `library.spec.js` | `cargo test` |
+| Preview and apply folder moves | `studio.spec.js` | Safe local moves preserve bookmarks, drafts and queued items |
+| Storage cleanup preview and protected files | `studio.spec.js` | `cargo test` checks the shared cleanup selection |
+| Resume the batch export queue after restarting | `studio.spec.js` | `cargo test` checks waiting, interrupted and finished jobs |
 | Make a reel, weekly reel | `library.spec.js`, `settings.spec.js` | `test:ui` |
 | Find overlapping clips | `library.spec.js`, `visual.spec.js` | `cargo test` |
 | Delete with Undo, Delete key, clip menu | `library.spec.js` | `test:ui` |

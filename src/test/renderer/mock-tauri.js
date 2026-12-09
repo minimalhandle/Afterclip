@@ -92,7 +92,12 @@ function installAfterclipMock(config) {
     'show-replay': () => null,
     'switch-capture-source': (p) => {
       state.settings.recordThisPc = !state.settings.recordThisPc;
+      if (p == null && state.settings.keepSwitchReplay && state.status.buffering) state.previousSwitchReplay = true;
       return { cardOn: !state.settings.recordThisPc, replaySaved: p?.replaySeconds != null };
+    },
+    'save-previous-replay': () => {
+      state.previousSwitchReplay = false;
+      return 'C:\\Afterclip test\\Clips\\Replay.mp4';
     },
     'card-preview': () => null,
     'close-panel': () => null,
@@ -146,6 +151,10 @@ function installAfterclipMock(config) {
     'recover-recording': () => 'C:\\Afterclip test\\Recordings\\Recovered.mp4',
     'dismiss-interrupted-recording': (file) => { state.interrupted = (state.interrupted ?? []).filter((f) => f !== file); },
     'media-page': mediaPage,
+    'rename-source': ({ source, name }) => {
+      for (const item of state.media.filter((item) => gameOf(item) === source)) item.game = name;
+      emit('library-moved', null);
+    },
     'audio-choices': () => state.audioChoices,
     'camera-choices': () => state.cameraChoices,
     'card-choices': () => state.cardChoices,
@@ -186,6 +195,9 @@ function installAfterclipMock(config) {
     'open-editor': () => null,
     'open-studio': () => null,
     'studio-state': () => clone(state.studio),
+    'preview-folder-moves': () => clone(state.folderMoves ?? []),
+    'apply-folder-moves': (moves) => ({ moved: moves.filter((move) => !move.blocked).length, skipped: moves.filter((move) => move.blocked).length, errors: [] }),
+    'preview-storage-cleanup': () => clone(state.cleanupPreview ?? { folder: state.settings.outputDir, freeBytes: 0, scheduledBytes: 0, scheduled: [], protected: [] }),
     'choose-archive-folder': () => 'E:\\Archive',
     'configure-media-archive': ({ folder, days }) => { state.studio.prefs.archiveFolder = folder; state.studio.prefs.archiveDays = days; },
     'run-media-archive': () => 3,

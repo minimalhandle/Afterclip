@@ -6,6 +6,38 @@ const note = (page) => page.locator('#studio-note');
 const studio = fixtures.state().studio;
 const selected = { studio: { ...studio, selection: [fixtures.state().media[0].file, fixtures.state().media[2].file] } };
 
+test('folder moves show destinations and conflicts before applying', async ({ open }) => {
+  const folderMoves = [
+    { from: 'C:/Clips/Veyra 2.2.5/a.mp4', to: 'C:/Clips/Veyra/a.mp4', blocked: false },
+    { from: 'C:/Clips/Veyra 2.2.3/b.mp4', to: 'C:/Clips/Veyra/b.mp4', blocked: true },
+  ];
+  const page = await open('studio', { folderMoves });
+  await expect(page.locator('#apply-folder-moves')).toBeDisabled();
+  await page.click('#preview-folder-moves');
+  await expect(page.locator('#folder-move-list')).toContainText('a.mp4 → Clips / Veyra');
+  await expect(page.locator('#folder-move-list')).toContainText('name already in use');
+  await page.click('#apply-folder-moves');
+  expect(await waitForCall(page, 'apply-folder-moves')).toEqual(folderMoves);
+  await expect(page.locator('#folder-move-summary')).toContainText('Moved 1 file');
+  await expect(page.locator('#apply-folder-moves')).toBeDisabled();
+});
+
+test('storage preview shows actual free space, eligible files and protected files', async ({ open }) => {
+  const page = await open('studio', { cleanupPreview: {
+    folder: 'D:/Afterclip', freeBytes: 8e9, scheduledBytes: 2e9,
+    scheduled: [{ file: 'D:/Afterclip/Clips/Old.mp4', bytes: 2e9 }],
+    protected: [{ file: 'D:/Afterclip/Clips/Starred.mp4', bytes: 3e9, reason: 'Favourite' }],
+  } });
+  await page.fill('#cleanup-size', '30');
+  await page.fill('#cleanup-days', '14');
+  await page.check('#cleanup-keep-tagged');
+  await page.click('#preview-cleanup');
+  expect(await waitForCall(page, 'preview-storage-cleanup')).toEqual({ limitGb: 30, days: 14, keepTagged: true });
+  await expect(page.locator('#cleanup-summary')).toContainText('8 GB free');
+  await expect(page.locator('#cleanup-list')).toContainText('Old.mp4 · 2 GB · Recycle Bin');
+  await expect(page.locator('#cleanup-list')).toContainText('Starred.mp4 · Favourite');
+});
+
 test.describe('batch export', () => {
   test('with nothing selected it says how to choose clips, and Add is off', async ({ open }) => {
     const page = await open('studio');

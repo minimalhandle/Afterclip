@@ -6,7 +6,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 const POLL: Duration = Duration::from_secs(1);
-/// What clips, recordings, screenshots and their game folder are named while a capture card is recorded.
+/// The name for capture-card screenshots and the fallback for videos without a usable device name.
 pub const CARD_NAME: &str = "CaptureCard";
 // A card normally sends its first picture within a few seconds of opening. After this, say it isn't.
 const NO_PICTURE_AFTER: Duration = Duration::from_secs(10);
@@ -138,7 +138,7 @@ impl CaptureManager {
 
     /// Says the card is being recorded. Leaving card mode restarts the engine, so game detection starts afresh then.
     fn show_card(&self, engine: &Engine, w: &mut Watcher, pause_without_signal: bool, card_hdr: bool, on_change: &impl Fn(&CaptureState)) {
-        // Keep card captures grouped under CaptureCard when game folders are on.
+        // Give screenshots a name while the capture card is active.
         if w.generation != engine.generation() || w.current.is_some() {
             engine.set_game(Some(CARD_NAME.into()));
             w.card_since = Some(Instant::now());

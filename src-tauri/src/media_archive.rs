@@ -131,7 +131,7 @@ impl Drop for Temporary {
     }
 }
 
-fn copy_to(source: &Path, target: &Path) -> Result<fs::Metadata, String> {
+pub(crate) fn copy_to(source: &Path, target: &Path) -> Result<fs::Metadata, String> {
     let mut input = File::open(source).map_err(|error| error.to_string())?;
     let original = input.metadata().map_err(|error| error.to_string())?;
     let parent = target.parent().ok_or("Invalid archive path.")?;

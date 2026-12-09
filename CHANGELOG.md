@@ -3,6 +3,15 @@
 Afterclip shows the section for its own version after an update, and the release script puts it in the
 update itself. Each version starts with `## ` and its number. Lines that start with `- ` show as a list.
 
+## 1.9.3
+
+- Different versions of the same game now share a folder and a library group. In View all, select a game or device and choose Rename this group to change its library name and the folder used for future saves.
+- With game folders on, capture-card clips and recordings go in a folder named after the card, such as Elgato 4K X.
+- Reorganize existing files in Tools previews moves for clips, recordings and screenshots. Applying the moves updates drafts, bookmarks and queued exports. Name conflicts and interrupted recordings are listed for review.
+- Turn on Keep replay when switching sources in Settings > Video to keep up to 30 seconds from the previous source for five minutes. Choose Save previous source replay on the home panel to save it as a clip.
+- Batch export keeps its queue and pause settings across restarts. Waiting jobs can resume, and interrupted jobs are flagged for review before retrying.
+- Storage cleanup preview in Tools shows the free space on your capture drive, which files your chosen limits would move to the Recycle Bin, and which files are protected.
+
 ## 1.9.2
 
 - Afterclip detects fullscreen Veyra again and follows its audio through your mixer. It captures Veyra through Windows Graphics Capture when available, and records the monitor instead if it can't get a picture and Capture privacy allows it.

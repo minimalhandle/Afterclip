@@ -8,6 +8,7 @@ let previousArchive;
 let captureBaseline = null;
 let latestReport = null;
 let previousReport = null;
+let folderMoves = [];
 // What the page last drew, so the once-a-second check only redraws when something changed, and the queue's
 // Retry buttons aren't rebuilt under the mouse.
 let shown = '';
@@ -34,6 +35,65 @@ function action(task) {
 function fileName(path) {
   return path.split(/[\\/]/).at(-1);
 }
+
+function previewRow(text, path) {
+  const row = document.createElement('div');
+  row.textContent = text;
+  row.title = path;
+  return row;
+}
+
+$('preview-folder-moves').onclick = action(async () => {
+  $('apply-folder-moves').disabled = true;
+  $('folder-move-summary').textContent = 'Checking the library…';
+  $('folder-move-list').replaceChildren();
+  folderMoves = await api.invoke('preview-folder-moves');
+  const count = folderMoves.filter((move) => !move.blocked).length;
+  const blocked = folderMoves.length - count;
+  $('folder-move-summary').textContent = folderMoves.length
+    ? `${count} ready to move. ${blocked} will stay in place.` : 'Files are already in their current group folders.';
+  $('folder-move-list').replaceChildren(...folderMoves.map(({ from, to, blocked, reason }) => {
+    const folder = to.split(/[\\/]/).slice(-3, -1).join(' / ');
+    return previewRow(`${fileName(from)} → ${folder}${blocked ? ` · ${reason ?? 'name already in use'}` : ''}`, `${from}\n${to}`);
+  }));
+  $('apply-folder-moves').disabled = !count;
+});
+
+$('apply-folder-moves').onclick = async () => {
+  $('apply-folder-moves').disabled = true;
+  $('preview-folder-moves').disabled = true;
+  try {
+    const result = await api.invoke('apply-folder-moves', folderMoves);
+    const skipped = result.skipped + result.errors.length;
+    $('folder-move-summary').textContent = `Moved ${result.moved} ${result.moved === 1 ? 'file' : 'files'}. ${skipped} skipped or unable to move.`;
+    $('folder-move-list').replaceChildren(...result.errors.map((error) => previewRow(error, error)));
+  } catch (error) {
+    $('folder-move-summary').textContent = error.message;
+  } finally {
+    folderMoves = [];
+    $('preview-folder-moves').disabled = false;
+  }
+};
+
+$('cleanup-rules').onsubmit = async (event) => {
+  event.preventDefault();
+  const button = $('preview-cleanup');
+  button.disabled = true;
+  try {
+    const rules = { limitGb: $('cleanup-size').valueAsNumber, days: $('cleanup-days').valueAsNumber, keepTagged: $('cleanup-keep-tagged').checked };
+    const plan = await api.invoke('preview-storage-cleanup', rules);
+    const gb = (bytes) => `${(bytes / 1e9).toLocaleString(undefined, { maximumFractionDigits: 2 })} GB`;
+    const free = plan.freeBytes == null ? 'Free space unavailable' : `${gb(plan.freeBytes)} free`;
+    const count = plan.scheduled.length;
+    $('cleanup-summary').textContent = `${free} on the drive for ${plan.folder}. ${count} ${count === 1 ? 'file' : 'files'} (${gb(plan.scheduledBytes)}) would go to the Recycle Bin. ${plan.protected.length} protected. Recycled files can still use disk space.`;
+    $('cleanup-list').replaceChildren(
+      ...plan.scheduled.map((item) => previewRow(`${fileName(item.file)} · ${gb(item.bytes)} · Recycle Bin`, item.file)),
+      ...plan.protected.map((item) => previewRow(`${fileName(item.file)} · ${item.reason}`, item.file)));
+  } catch (error) {
+    $('cleanup-summary').textContent = error.message;
+    $('cleanup-list').replaceChildren();
+  } finally { button.disabled = false; }
+};
 
 async function loadInterrupted() {
   const files = await api.invoke('interrupted-recordings');
@@ -197,6 +257,10 @@ async function refreshStudio() {
   if (!initialized) {
     $('recovery-seconds').value = prefs.recoverySeconds;
     $('recovery-size').value = prefs.recoveryMb || 500;
+    const rules = state.storageRules ?? {};
+    $('cleanup-size').value = rules.limitGb ?? 0;
+    $('cleanup-days').value = rules.days ?? 0;
+    $('cleanup-keep-tagged').checked = !!rules.keepTagged;
     initialized = true;
   }
   $('batch-selection').textContent = selection.length

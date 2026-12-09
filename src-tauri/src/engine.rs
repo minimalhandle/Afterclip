@@ -219,13 +219,15 @@ impl Engine {
         self.root.join("bin").join("64bit")
     }
 
-    /// With a game known and game folders on, files go in a folder named after it.
-    fn game_folder(&self, base: PathBuf) -> PathBuf {
-        let wanted = self.settings.lock().unwrap().game_folders;
-        match self.safe_game().filter(|_| wanted) {
-            Some(game) => base.join(game),
-            None => base,
+    /// With game folders on, versions of the same game share a folder.
+    fn game_destination(&self, base: PathBuf, fallback: &str, settings: &Settings) -> (PathBuf, String) {
+        let Some(game) = self.safe_game() else { return (base, fallback.to_string()); };
+        if !settings.game_folders {
+            return (base, game);
         }
+        let title = game_label(&game);
+        let folder = base.join(settings.source_name(&title));
+        (folder, game)
     }
 
     /// The file being recorded right now, which isn't playable until it stops.
@@ -814,9 +816,9 @@ impl Engine {
             return Err("Replay buffer is not running".into());
         }
         let label = if seconds > 0 { format!("{seconds}s") } else { "full".to_string() };
-        let folder = self.game_folder(self.clips_dir());
+        let (folder, prefix) = self.video_destination(self.clips_dir(), "Clip");
         fs::create_dir_all(&folder).map_err(|e| format!("Could not create {}: {e}", folder.display()))?;
-        let file = unique_path(&folder.join(format!("{}_{}_{label}.mp4", self.video_prefix("Clip"), timestamp())));
+        let file = unique_path(&folder.join(format!("{prefix}_{}_{label}.mp4", timestamp())));
 
         // RAM saves at once, so it's used whenever it holds enough. Anything longer comes from the disk.
         let (ram_since, ram_seconds) = *self.ram.lock().unwrap();
@@ -978,9 +980,10 @@ impl Engine {
         }
         let stamp = timestamp();
         let raw = unique_path(&self.staging_dir().join(format!("{stamp}.nv12")));
-        let folder = self.game_folder(self.screenshots_dir());
+        let base = self.screenshots_dir();
+        let (folder, prefix) = self.game_destination(base, "Screenshot", &self.settings.lock().unwrap());
         fs::create_dir_all(&folder).map_err(|e| format!("Could not create {}: {e}", folder.display()))?;
-        let output = unique_path(&folder.join(format!("{}_{stamp}.png", self.name_prefix("Screenshot"))));
+        let output = unique_path(&folder.join(format!("{prefix}_{stamp}.png")));
         let converted = self.rpc("screenshot", json!({ "path": raw })).and_then(|frame| {
             let (width, height) = (frame["width"].to_string(), frame["height"].to_string());
             // An HDR frame comes as 10-bit P010, which the PNG step turns into SDR.
@@ -1053,19 +1056,17 @@ impl Engine {
             // % too, because split recordings name their files through a date pattern.
             .filter(|c| !r#"<>:"/\|?*%"#.contains(*c) && !c.is_control())
             .collect();
-        Some(safe.trim().trim_end_matches('.').trim().to_string()).filter(|s| !s.is_empty())
+        Some(safe.trim_start().trim_end_matches(|c: char| c == '.' || c.is_whitespace()).to_string()).filter(|s| !s.is_empty())
     }
 
-    fn name_prefix(&self, fallback: &str) -> String {
-        self.safe_game().unwrap_or_else(|| fallback.to_string())
-    }
-
-    fn video_prefix(&self, fallback: &str) -> String {
-        if let Some((device, _)) = self.settings.lock().unwrap().card() {
-            let model = directshow_device_name(device).replace("#3A", ":").replace("#22", "#");
-            return crate::library::clean_file_stem(&model).unwrap_or_else(|_| crate::capture::CARD_NAME.into());
+    pub(crate) fn video_destination(&self, base: PathBuf, fallback: &str) -> (PathBuf, String) {
+        let settings = self.settings.lock().unwrap();
+        if let Some((device, _)) = settings.card() {
+            let name = card_model(device);
+            let folder = if settings.game_folders { base.join(settings.source_name(&name)) } else { base };
+            return (folder, name);
         }
-        self.name_prefix(fallback)
+        self.game_destination(base, fallback, &settings)
     }
 
     /// The audio devices and running apps that can be recorded right now.
@@ -1391,8 +1392,7 @@ impl Engine {
             return Ok(false);
         }
         if self.status().privacy_paused { return Err("Resume privacy pause before starting a recording.".into()); }
-        let prefix = self.video_prefix("Recording");
-        let folder = self.game_folder(self.recordings_dir());
+        let (folder, prefix) = self.video_destination(self.recordings_dir(), "Recording");
         fs::create_dir_all(&folder).map_err(|e| format!("Could not create {}: {e}", folder.display()))?;
         let file = unique_path(&folder.join(format!("{prefix}_{}.mp4", timestamp())));
         *self.recording_file.lock().unwrap() = Some(file.clone());
@@ -1588,6 +1588,47 @@ impl Engine {
     }
 }
 
+pub(crate) fn game_label(title: &str) -> String {
+    let short = unversioned_game_title(title).split_whitespace().collect::<Vec<_>>().join(" ");
+    if short == title {
+        return short;
+    }
+    crate::library::clean_file_stem(&short).unwrap_or_else(|_| title.to_string())
+}
+
+/// Window titles can end with a version and a live frame-rate readout.
+fn unversioned_game_title(title: &str) -> &str {
+    for (index, _) in title.match_indices(char::is_whitespace) {
+        let mut suffix = title[index..].split_whitespace();
+        let Some(word) = suffix.next() else { break; };
+        let word = word.strip_prefix('(').and_then(|rest| rest.strip_suffix(')')).unwrap_or(word);
+        // A bare number or two-part decimal can be part of the game's name, as in DiRT Rally 2.0.
+        let (version, min_parts) = match word.strip_prefix(['v', 'V']) {
+            Some(version) => (version, 2),
+            None => (word, 3),
+        };
+        let core = version.split(['-', '+']).next().unwrap_or_default();
+        let mut parts = core.split('.');
+        if parts.clone().count() < min_parts || !parts.all(|part| {
+            !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit())
+        }) {
+            continue;
+        }
+
+        let version_suffix = suffix.next().is_none_or(|rate| {
+            rate.parse::<f32>().is_ok_and(|rate| rate.is_finite() && rate >= 0.0)
+                && suffix.next().is_some_and(|unit| unit.eq_ignore_ascii_case("fps"))
+        });
+        if version_suffix {
+            let name = title[..index].trim_end_matches(|c: char| c.is_whitespace() || matches!(c, '.' | '-' | '–' | '—'));
+            if !name.is_empty() {
+                return name;
+            }
+        }
+    }
+    title
+}
+
 /// The title:class:exe string OBS's capture sources use to find a window.
 fn window_match(app: &FullscreenApp) -> String {
     let encode = |s: &str| s.replace('#', "#22").replace(':', "#3A");
@@ -1619,6 +1660,13 @@ impl ShareAudio {
 /// DirectShow device IDs contain the escaped name followed by a colon and the device path.
 pub(crate) fn directshow_device_name(id: &str) -> &str {
     id.split_once(':').map_or(id, |(name, _)| name)
+}
+
+pub(crate) fn card_model(device: &str) -> String {
+    let model = directshow_device_name(device).replace("#3A", ":").replace("#22", "#");
+    crate::library::clean_file_stem(&model).ok()
+        .filter(|name| !name.ends_with('.'))
+        .unwrap_or_else(|| crate::capture::CARD_NAME.into())
 }
 
 /// The Windows recording device that is the capture card's DirectShow audio device, by name, or "" for none.
@@ -1655,7 +1703,7 @@ fn beside(file: &Path, fallback: &Path) -> PathBuf {
     file.parent().map(Path::to_path_buf).unwrap_or_else(|| fallback.to_path_buf())
 }
 
-fn timestamp() -> String {
+pub(crate) fn timestamp() -> String {
     chrono::Local::now().format("%Y-%m-%d_%H-%M-%S").to_string()
 }
 
@@ -1687,28 +1735,74 @@ mod tests {
     use super::*;
 
     #[test]
-    fn videos_use_the_active_cards_model_as_their_prefix() {
+    fn game_folders_ignore_versions_and_live_frame_rates() {
         let root = PathBuf::from("output");
         let mut settings = Settings::defaults(&root, 1920, 1080);
+        settings.game_folders = true;
+        let engine = Engine::new(root.clone(), root, settings.clone(), Box::new(|_| {}));
+        for (title, folder) in [
+            ("Veyra 2.2.3", "Veyra"),
+            ("Veyra 2.2.5", "Veyra"),
+            ("Americas  LarpCity v1.2.6-rc.1 60 fps 16.7 ms/frame 11 draws/frame", "Americas LarpCity"),
+            ("Americas  LarpCity v1.2.6-rc.1 60 fps 16.7 ms/frame 90 draws/frame", "Americas LarpCity"),
+            ("Americas  LarpCity v1.3.0 15 fps 68.3 ms/frame 1 draws/frame", "Americas LarpCity"),
+            ("Americas  LarpCity v1.3.0 51 fps 19.6 ms/frame 11 draws/frame", "Americas LarpCity"),
+            ("Americas  LarpCity", "Americas LarpCity"),
+            ("Example Game - (V1.2+build.5)", "Example Game"),
+            ("Half-Life 2", "Half-Life 2"),
+            ("DiRT Rally 2.0", "DiRT Rally 2.0"),
+            ("Game v1.2 Deluxe Edition", "Game v1.2 Deluxe Edition"),
+            ("CaptureCard", "CaptureCard"),
+            ("CON v1.2.3", "CON v1.2.3"),
+        ] {
+            engine.set_game(Some(title.into()));
+            for (base, fallback) in [(engine.clips_dir(), "Clip"), (engine.recordings_dir(), "Recording")] {
+                let (destination, _) = engine.video_destination(base.clone(), fallback);
+                assert_eq!(destination, base.join(folder), "{title}");
+            }
+        }
+
+        engine.set_game(None);
+        assert_eq!(engine.video_destination(engine.clips_dir(), "Clip"), (engine.clips_dir(), "Clip".into()));
+        settings.game_folders = false;
+        engine.use_settings(settings);
+        engine.set_game(Some("Veyra 2.2.5".into()));
+        assert_eq!(engine.video_destination(engine.clips_dir(), "Clip"), (engine.clips_dir(), "Veyra 2.2.5".into()));
+    }
+
+    #[test]
+    fn videos_use_the_active_cards_model_for_the_folder_and_filename() {
+        let root = PathBuf::from("output");
+        let mut settings = Settings::defaults(&root, 1920, 1080);
+        settings.game_folders = true;
         settings.capture_card = true;
         settings.capture_card_device = r"Elgato 4K X:\\?\usb#22vid_0fd9".into();
         let engine = Engine::new(root.clone(), root, settings.clone(), Box::new(|_| {}));
-        assert_eq!(engine.video_prefix("Clip"), "Elgato 4K X");
-        assert_eq!(engine.video_prefix("Recording"), "Elgato 4K X");
+        for (base, fallback) in [(engine.clips_dir(), "Clip"), (engine.recordings_dir(), "Recording")] {
+            assert_eq!(engine.video_destination(base.clone(), fallback), (base.join("Elgato 4K X"), "Elgato 4K X".into()));
+        }
 
         settings.capture_card_device = "Card #222#3A 100%:path".into();
         engine.use_settings(settings.clone());
-        assert_eq!(engine.video_prefix("Recording"), "Card #2 100");
-
-        settings.capture_card_device = " :path".into();
+        assert_eq!(engine.video_destination(engine.recordings_dir(), "Recording"),
+            (engine.recordings_dir().join("Card #2 100"), "Card #2 100".into()));
+        settings.game_folders = false;
         engine.use_settings(settings.clone());
-        assert_eq!(engine.video_prefix("Clip"), crate::capture::CARD_NAME);
+        assert_eq!(engine.video_destination(engine.recordings_dir(), "Recording"), (engine.recordings_dir(), "Card #2 100".into()));
+
+        settings.game_folders = true;
+        for device in [" :path", ".. .:path"] {
+            settings.capture_card_device = device.into();
+            engine.use_settings(settings.clone());
+            let card = crate::capture::CARD_NAME;
+            assert_eq!(engine.video_destination(engine.clips_dir(), "Clip"), (engine.clips_dir().join(card), card.into()));
+        }
 
         settings.record_this_pc = true;
         engine.use_settings(settings);
-        assert_eq!(engine.video_prefix("Recording"), "Recording");
+        assert_eq!(engine.video_destination(engine.recordings_dir(), "Recording"), (engine.recordings_dir(), "Recording".into()));
         engine.set_game(Some("Example Game".into()));
-        assert_eq!(engine.video_prefix("Clip"), "Example Game");
+        assert_eq!(engine.video_destination(engine.clips_dir(), "Clip"), (engine.clips_dir().join("Example Game"), "Example Game".into()));
     }
 
     #[test]

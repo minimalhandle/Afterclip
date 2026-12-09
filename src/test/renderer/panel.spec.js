@@ -119,6 +119,16 @@ test.describe('capture card', () => {
     await expect(page.locator('#switch-capture-source')).toBeDisabled();
     await expect(page.locator('#switch-capture-source')).toHaveAttribute('title', 'Stop recording before switching sources.');
   });
+
+  test('a retained buffer can be saved after the capture source switches', async ({ open }) => {
+    const page = await open('panel', { settings: { captureCard: true, captureCardDevice: 'capture-card-1', keepSwitchReplay: true } });
+    await expect(page.locator('#save-previous-replay')).toBeHidden();
+    await page.click('#switch-capture-source');
+    await page.click('#save-previous-replay');
+    await waitForCall(page, 'save-previous-replay');
+    await expect(page.locator('#save-previous-replay')).toBeHidden();
+    await expect(page.locator('#banner')).toContainText('Previous replay saved');
+  });
 });
 
 test.describe('saving', () => {

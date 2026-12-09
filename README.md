@@ -60,10 +60,11 @@ Turn on **Record a capture card** in **Settings > Video** to clip and record a c
 - **Its own sound:** **Card audio** goes in the main mix, with its own **Card volume** and level meter. Turn on **Card audio on its own track** to also get a track named Capture card. Afterclip warns if a mic source is really the card, which would record it twice.
 - **Switch in a press:** while **Record a capture card** is on, the home panel lets you switch between this PC and the card. The tray menu, the **Switch to the capture card** hotkey in **Settings > Controls**, and the **Capture Card** Stream Deck key can switch sources too. Switching clears the replay buffer.
 - **Save before switching:** choose **Save last 30s** or **Save whole buffer** in the home panel. Afterclip saves the replay before it changes sources.
+- **Keep a replay for later:** turn on **Keep replay when switching sources** under **Settings > Video**. A regular source switch keeps up to 30 seconds of the previous source for five minutes. Use **Save previous source replay** on the home panel to make it a clip.
 - **Capture presets:** under **Settings > Video**, name and save a card's video and audio settings, then apply them again when you change consoles or inputs.
 - **Pause when there's no signal:** after a minute of the card's NO SIGNAL screen, such as with the console off, the buffer pauses so your graphics card isn't encoding a blank screen. It starts again within a few seconds of a picture arriving. Otherwise the buffer runs all the time, even with **Only buffer during games** on.
 - **Signal monitoring:** a steady picture needs fewer GPU readbacks. Afterclip checks more often while looking for a signal or showing the card preview.
-- **Named for the card:** clips and recordings start with the card's model name, such as `Elgato 4K X`. With game folders on, card captures go in a CaptureCard folder. The panel says when the card sends no picture, usually because another app has it open.
+- **Named for the card:** clips and recordings start with the card's model name, such as `Elgato 4K X`. With game folders on, those videos go in a folder with the same model name. The panel says when the card sends no picture, usually because another app has it open.
 
 ### Your webcam
 
@@ -115,11 +116,15 @@ Open **View all**, choose **Screenshots**, and type text visible in a screenshot
 
 **Session history** in **View all** lets you review earlier sessions. Select a session and switch between the Clips, Recordings, and Screenshots tabs to see what was saved during it. Open a recording in **Edit and share** to find its markers.
 
+The library groups media by the same game or capture-device name used for folders. Select a group in **View all** and choose **Rename this group** to set the name used for future folders and library filters.
+
 ### Tools
 
 **Tools** is available from the home panel.
 
-- **Batch export:** run a share recipe on every clip you selected in the library, one after another. The queue can pause, and can wait while you're in a game or recording.
+- **Batch export:** run a share recipe on every clip you selected in the library, one after another. The queue keeps its jobs and pause settings across restarts. Waiting jobs can continue. If a job was interrupted, confirm whether it already made a copy or sent an upload before retrying it.
+- **Reorganize existing files:** preview how clips, recordings and screenshots would move into their current group folders. Apply the moves to update their bookmarks, drafts and queued exports. Name conflicts stay in place.
+- **Storage cleanup preview:** try an age or size limit and see the files that would go to the Recycle Bin, the files protected by your rules, and the current free space on the capture drive. Previewing leaves your storage settings as they are.
 - **Replay recovery:** saves a recoverable copy of the buffer about every 30 seconds, within a disk cap you set, so a crash doesn't lose it. **Restore latest** brings it back.
 - **Interrupted recordings:** choose **Check for recordings**, then **Recover copy** to try to save playable footage from a recording interrupted by a crash or power loss. Recovery depends on the data the file contains and keeps the original intact.
 - **Import clips:** copies MP4, MKV and MOV files into Afterclip, or watches a folder and imports new clips once they finish writing.

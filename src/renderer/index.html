@@ -99,6 +99,9 @@
       </select>
       <button id="switch-capture-source" class="small" type="button">Record this PC instead</button>
     </div>
+    <div class="row capture-source" id="previous-switch-replay" hidden>
+      <button id="save-previous-replay" class="small" type="button">Save previous source replay</button>
+    </div>
     <div class="buffer-line">
       <div id="buffer-time" class="buffer-time">0:00</div>
       <div id="buffer-note" class="buffer-note"></div>
@@ -159,6 +162,12 @@
       <button id="find-overlaps" class="small" title="Finds clips saved so close together that they show the same moment">Find overlapping clips</button>
       <select id="session-history" aria-label="Review saving session"><option value="">Session history</option></select>
     </div>
+    <button id="rename-source" class="small" type="button" hidden>Rename this group</button>
+    <form id="rename-source-form" class="row wrap" hidden>
+      <input id="source-name" maxlength="120" aria-label="Library group name" required>
+      <button type="submit" id="save-source-name" class="small primary">Save name</button>
+      <button type="button" id="cancel-source-name" class="small">Cancel</button>
+    </form>
     <div id="overlaps" class="overlaps" hidden></div>
   </div>
   <div id="banner" class="banner" hidden></div>
@@ -378,6 +387,10 @@
       <div class="setting">
         <div class="setting-text"><div class="setting-name">Pause when there's no signal</div><div class="setting-desc">After a minute of the card's NO SIGNAL screen, or any still, plain picture, the buffer pauses so your graphics card isn't encoding a blank screen. It starts again within a few seconds of a picture arriving.</div></div>
         <input id="cardPauseWithoutSignal" class="switch" type="checkbox" aria-label="Pause when there's no signal">
+      </div>
+      <div class="setting">
+        <div class="setting-text"><div class="setting-name">Keep replay when switching sources</div><div class="setting-desc">Keep up to 30 seconds from the previous source for five minutes when you choose Switch only.</div></div>
+        <input id="keepSwitchReplay" class="switch" type="checkbox" aria-label="Keep replay when switching sources">
       </div>
       <p id="card-doubled" class="note warn" hidden></p>
     </div>

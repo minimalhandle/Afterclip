@@ -24,6 +24,7 @@ mod recording_recovery;
 mod render;
 mod settings;
 mod studio;
+mod switch_replay;
 mod highlights;
 mod heavy_work;
 mod instant_replay;
@@ -39,6 +40,7 @@ mod app_windows;
 mod media;
 mod catalogue;
 mod media_archive;
+mod media_organize;
 mod performance_report;
 mod watchers;
 pub(crate) use app_windows::*;
@@ -125,6 +127,7 @@ struct Core {
     angle_file: Mutex<Option<PathBuf>>,
     analysis_lock: Mutex<()>,
     studio: studio::Studio,
+    switch_replay: Mutex<Option<switch_replay::SwitchReplay>>,
     ready_windows: Mutex<Vec<String>>,
     library: Mutex<LibraryData>,
     library_file: PathBuf,
@@ -1098,6 +1101,7 @@ fn state(core: tauri::State<Shared>) -> Value {
         "streamDeck": stream_deck_json(&core, &settings),
         "remote": remote_json(&core),
         "lastSession": session_info,
+        "previousSwitchReplay": switch_replay::available(&core),
     })
 }
 
@@ -1305,7 +1309,8 @@ fn rename_clip(core: tauri::State<Shared>, payload: RenameArgs) -> Result<String
     if let Err(error) = drafts::rename_media(&path, &target) { core.log_ui(&error); }
     forget_thumbnails(&core, &old_name);
     let mut library = core.library.lock().unwrap();
-    library.rename(&old_name, &new_name, payload.game);
+    let source = media::original_source(&path, &old_name, None).map(str::to_owned).or(payload.game);
+    library.rename(&old_name, &new_name, source);
     library.save(&core.library_file)?;
     Ok(target.to_string_lossy().into_owned())
 }
@@ -1728,6 +1733,7 @@ fn audio_choices(core: tauri::State<Shared>) -> Result<Value, String> {
 fn save_settings(core: tauri::State<Shared>, payload: Settings) -> Result<Value, String> {
     apply_settings(&core, |current| Ok(Settings {
         record_this_pc: payload.capture_card && current.capture_card && current.record_this_pc,
+        source_names: current.source_names.clone(),
         ..payload
     }))
 }
@@ -1775,6 +1781,8 @@ fn next_audio_preset(core: &Shared) -> Result<(), String> {
 fn switch_card(core: &Shared, replay: Option<i64>) -> Result<bool, String> {
     let (mut on, mut toast) = (false, false);
     let mut saved = false;
+    let mut replay_kept = false;
+    let mut keep_error = None;
     apply_settings(core, |current| {
         if current.capture_card_device.is_empty() {
             return Err("Choose a capture card in Settings, under Video.".into());
@@ -1788,6 +1796,14 @@ fn switch_card(core: &Shared, replay: Option<i64>) -> Result<bool, String> {
             }
             core.save_clip_now(seconds, false, None, "Replay saved")?;
             saved = true;
+        } else if current.keep_switch_replay && core.engine.status().buffering && !core.engine.status().privacy_paused {
+            match switch_replay::SwitchReplay::capture(core) {
+                Ok(replay) => {
+                    *core.switch_replay.lock().unwrap() = Some(replay);
+                    replay_kept = true;
+                }
+                Err(error) => keep_error = Some(error),
+            }
         }
         on = !current.records_card();
         toast = current.toast_enabled;
@@ -1797,7 +1813,8 @@ fn switch_card(core: &Shared, replay: Option<i64>) -> Result<bool, String> {
     if toast {
         win32::show_toast(if on { "Recording the capture card" } else { "Recording this PC" });
     }
-    let _ = core.app.emit("feedback", json!({ "kind": "card", "ok": true, "cardOn": on, "replaySaved": saved }));
+    let _ = core.app.emit("feedback", json!({ "kind": "card", "ok": true, "cardOn": on, "replaySaved": saved,
+        "replayKept": replay_kept, "replayError": keep_error }));
     Ok(on)
 }
 
@@ -1849,6 +1866,7 @@ fn apply_settings(core: &Shared, change: impl FnOnce(&Settings) -> Result<Settin
         sync_elevated_task(&core.ui_log, clean.run_as_admin);
     }
     clean.save(&core.settings_file).map_err(|e| format!("Could not save settings: {e}"))?;
+    if current.keep_switch_replay && !clean.keep_switch_replay { core.switch_replay.lock().unwrap().take(); }
     win32::set_toast_corner(&clean.toast_corner);
     let clean_size = (clean.width, clean.height, clean.fps);
     let (clean_camera, clean_push_to_talk) = (clean.camera_enabled, clean.push_to_talk);
@@ -2341,17 +2359,20 @@ fn main() {
             recording_recovery::interrupted_recordings, recording_recovery::recover_recording, recording_recovery::dismiss_interrupted_recording,
  import_settings, running_apps, pick_game, audio_choices, camera_choices, card_choices, card_preview, card_modes, display_info,
             save_settings, switch_capture_source, restart_admin, window_ready, open_editor, editor_files, export_edit,
+            switch_replay::save_previous_replay,
             open_share, share_source, share_duration, save_share_recipe, delete_share_recipe,
             highlights::recording_markers, highlights::export_highlights,
             instant_replay::show_replay, capture_targets, pause_recording,
             library_backup::backup_library, library_backup::restore_library,
             media_archive::choose_archive_folder, media_archive::configure_media_archive, media_archive::run_media_archive, media_archive::bring_media_back,
+            media_organize::preview_folder_moves, media_organize::apply_folder_moves,
+            media::preview_storage_cleanup,
             performance_report::capture_performance_report,
             performance_report::capture_baseline, performance_report::save_capture_baseline,
             share_video_tracks, render::export_webcam,
             screenshot_ocr::screenshots_to_index, screenshot_ocr::screenshot_image, screenshot_ocr::save_screenshot_text, screenshot_ocr::screenshot_index_busy,
             save_game_layout, pick_angle, sync_angle,
-            media::media_page, drafts::save_timeline_draft, drafts::load_timeline_draft, drafts::save_share_draft, drafts::load_share_draft,
+            media::media_page, media::rename_source, drafts::save_timeline_draft, drafts::load_timeline_draft, drafts::save_share_draft, drafts::load_share_draft,
             studio::open_studio, studio::studio_state, studio::configure_recovery, studio::checkpoint_now, studio::restore_replay,
             studio::import_clips, studio::set_watch_folder, studio::clip_bookmarks,
             studio::phone_share, studio::stop_phone_share, studio::enqueue_batch, studio::control_batch,
@@ -2444,6 +2465,7 @@ fn main() {
             }));
 
             let _ = fs::create_dir_all(&home);
+            switch_replay::clear_stale();
             let core: Shared = Arc::new(Core {
                 activity: activity::Activity::load(user_data.join("capture-history.json")),
                 catalogue: Mutex::new(catalogue::Catalogue::default()),
@@ -2474,6 +2496,7 @@ fn main() {
                 angle_file: Mutex::new(None),
                 analysis_lock: Mutex::new(()),
                 studio: studio::Studio::load(),
+                switch_replay: Mutex::new(None),
                 ready_windows: Mutex::new(Vec::new()),
                 library: Mutex::new(LibraryData::load(&user_data.join("library.json"))),
                 library_file: user_data.join("library.json"),
@@ -2651,6 +2674,7 @@ fn main() {
             RunEvent::ExitRequested { code: None, api, .. } => api.prevent_exit(),
             RunEvent::Exit => {
                 if let Some(core) = app.try_state::<Shared>() {
+                    core.switch_replay.lock().unwrap().take();
                     if !core.quitting.swap(true, Ordering::SeqCst) {
                         core.studio.wake_queue();
                         // Waits for the engine, so a running recording is finalized before the process ends.

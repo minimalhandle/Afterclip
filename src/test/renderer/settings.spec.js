@@ -30,7 +30,7 @@ const FIELDS = [
   ['video', 'captureCardAudio', 'captureCardAudio', String, card], ['video', 'cardResolution', 'cardResolution', String, card],
   ['video', 'cardFps', 'cardFps', NUMBER, card], ['video', 'cardHdr', 'cardHdr', Boolean, card],
   ['video', 'cardBitrateKbps', 'cardBitrateKbps', NUMBER, card], ['video', 'cardAudioOwnTrack', 'cardAudioOwnTrack', Boolean, card],
-  ['video', 'cardPauseWithoutSignal', 'cardPauseWithoutSignal', Boolean, card], ['video', 'verticalMode'],
+  ['video', 'cardPauseWithoutSignal', 'cardPauseWithoutSignal', Boolean, card], ['video', 'keepSwitchReplay', 'keepSwitchReplay', Boolean, card], ['video', 'verticalMode'],
   ['video', 'bufferMinutes', 'bufferSeconds', (v) => Math.round(Number(v) * 60)], ['video', 'clipAfterSeconds', 'clipAfterSeconds', NUMBER],
   ['video', 'extendOnDoublePress'], ['video', 'bufferOnlyInGames'], ['video', 'diskBuffer'], ['video', 'freeMemoryInGames'],
   ['video', 'replayRamMb', 'replayRamMb', NUMBER], ['video', 'recordingOnly'], ['video', 'recordSplit', 'recordSplitSeconds', NUMBER],

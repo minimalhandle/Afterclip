@@ -13,7 +13,7 @@ pub(crate) struct Media {
     pub(crate) favourite: bool,
     pub(crate) archived: bool,
     pub(crate) available: bool,
-    /// Only set for a renamed clip, whose file name no longer says.
+    /// The library group, including any name the user assigned to the source.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) game: Option<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -58,23 +58,65 @@ impl Media {
 }
 
 fn game_name<'a>(name: &'a str, game: Option<&'a str>) -> &'a str {
-        if let Some(game) = game { return game; }
-        let stem = name.rsplit_once('.').map_or(name, |(stem, _)| stem);
-        for (index, _) in stem.match_indices('_') {
-            let tail = &stem.as_bytes()[index + 1..];
-            let format = b"0000-00-00_00-00";
-            if tail.len() >= format.len() && tail.iter().zip(format).all(|(actual, expected)| {
-                if *expected == b'0' { actual.is_ascii_digit() } else { actual == expected }
-            }) {
-                return match &stem[..index] {
-                    "Clip" | "Recording" | "Screenshot" => "Desktop",
-                    "Merged" => "Merged clip",
-                    "Edit" => "Edit clip",
-                    game => game,
-                };
-            }
+    game.or_else(|| recorded_source(name)).unwrap_or_else(|| name.rsplit_once('.').map_or(name, |(stem, _)| stem))
+}
+
+fn recorded_source(name: &str) -> Option<&str> {
+    for (index, _) in name.match_indices('_') {
+        let tail = &name.as_bytes()[index + 1..];
+        let format = b"0000-00-00_00-00";
+        if tail.len() >= format.len() && tail.iter().zip(format).all(|(actual, expected)| {
+            if *expected == b'0' { actual.is_ascii_digit() } else { actual == expected }
+        }) {
+            return Some(match &name[..index] {
+                "Clip" | "Recording" | "Screenshot" => "Desktop",
+                "Merged" => "Merged clip",
+                "Edit" => "Edit clip",
+                game => game,
+            });
         }
-        stem
+    }
+    None
+}
+
+pub(crate) fn original_source<'a>(path: &'a Path, name: &'a str, remembered: Option<&'a str>) -> Option<&'a str> {
+    let folder = path.parent().filter(|parent| parent.parent().and_then(Path::file_name)
+        .and_then(|dir| dir.to_str()).is_some_and(|dir| matches!(dir, "Clips" | "Recordings" | "Screenshots")))
+        .and_then(Path::file_name).and_then(|dir| dir.to_str());
+    match remembered.or_else(|| recorded_source(name)) {
+        Some(crate::capture::CARD_NAME | "Desktop" | "Merged clip" | "Edit clip") if folder.is_some() => folder,
+        source => source.or(folder),
+    }
+}
+
+pub(crate) fn source_group(settings: &Settings, source: &str) -> String {
+    if let Some(name) = settings.source_names.get(&source.to_lowercase()) { return name.clone(); }
+    let stripped = engine::game_label(source);
+    let source = if stripped != source && settings.knows_card_name(source) { source } else { &stripped };
+    settings.source_name(source).to_string()
+}
+
+#[derive(Deserialize)]
+pub struct SourceName {
+    source: String,
+    name: String,
+}
+
+#[tauri::command(async)]
+pub fn rename_source(core: tauri::State<Shared>, payload: SourceName) -> Result<(), String> {
+    let source = payload.source.trim();
+    if source.is_empty() { return Err("Choose a library group first.".into()); }
+    let name = clean_file_stem(&payload.name)?;
+    apply_settings(&core, |current| {
+        let mut updated = current.clone();
+        for existing in updated.source_names.values_mut().filter(|existing| existing.eq_ignore_ascii_case(source)) {
+            *existing = name.clone();
+        }
+        updated.source_names.insert(source.to_lowercase(), name);
+        Ok(updated)
+    })?;
+    let _ = core.app.emit("library-moved", ());
+    Ok(())
 }
 
 struct MediaView<'a> {
@@ -86,16 +128,17 @@ struct MediaView<'a> {
     favourite: bool,
     archived: bool,
     available: bool,
-    game: Option<&'a str>,
+    game: Option<String>,
     tags: &'a [String],
 }
 
 impl<'a> MediaView<'a> {
-    fn new(entry: &'a catalogue::FileEntry, library: &'a LibraryData, archived: bool, available: bool) -> Self {
+    fn new(entry: &'a catalogue::FileEntry, library: &'a LibraryData, settings: &Settings, archived: bool, available: bool) -> Self {
+        let source = original_source(&entry.path, &entry.name, library.games.get(&entry.name).map(String::as_str));
         Self {
             path: &entry.path, name: &entry.name, size: entry.size, mtime: entry.modified, kind: entry.kind,
             favourite: library.favourites.contains(&entry.name), archived, available,
-            game: library.games.get(&entry.name).map(String::as_str),
+            game: source.map(|name| source_group(settings, name)),
             tags: library.tags.get(&entry.name).map(Vec::as_slice).unwrap_or_default(),
         }
     }
@@ -104,7 +147,7 @@ impl<'a> MediaView<'a> {
         Media {
             file: self.path.to_string_lossy().into_owned(), name: self.name.to_owned(), size: self.size,
             mtime: self.mtime, kind: self.kind, favourite: self.favourite, archived: self.archived, available: self.available,
-            game: self.game.map(str::to_owned), tags: self.tags.to_vec(),
+            game: self.game.clone(), tags: self.tags.to_vec(),
         }
     }
 }
@@ -122,16 +165,21 @@ fn query_media(mut media: Vec<MediaView<'_>>, query: MediaQuery, text: &std::col
     });
     let kind_total = media.len();
     let (games, tags) = if query.facets {
-        use std::collections::BTreeSet;
-        let games: BTreeSet<_> = media.iter().map(|item| game_name(item.name, item.game)).collect();
+        use std::collections::{BTreeMap, BTreeSet};
+        let mut games = BTreeMap::new();
+        for item in &media {
+            let group = game_name(item.name, item.game.as_deref());
+            games.entry(group.to_lowercase()).and_modify(|name: &mut &str| *name = (*name).min(group)).or_insert(group);
+        }
         let tags: BTreeSet<_> = media.iter().flat_map(|item| item.tags.iter()).collect();
-        (games.into_iter().map(str::to_owned).collect(), tags.into_iter().cloned().collect())
+        (games.into_values().map(str::to_owned).collect(), tags.into_iter().cloned().collect())
     } else { (Vec::new(), Vec::new()) };
     let search = query.search.trim().to_lowercase();
+    let game_filter = query.game.to_lowercase();
     media.retain(|item| {
-        let game = game_name(item.name, item.game);
+        let game = game_name(item.name, item.game.as_deref());
         (!query.favourites || item.favourite)
-            && (query.game.is_empty() || game == query.game)
+            && (game_filter.is_empty() || game.to_lowercase() == game_filter)
             && (query.tag.is_empty() || item.tags.contains(&query.tag))
             && query.session.is_none_or(|[start, end]| (start..=end).contains(&item.mtime))
             && (search.is_empty() || text.contains(item.path.to_string_lossy().as_ref()) || format!("{} {} {}", item.name, game,
@@ -166,12 +214,13 @@ fn query_media(mut media: Vec<MediaView<'_>>, query: MediaQuery, text: &std::col
 #[tauri::command(async)]
 pub fn media_page(core: tauri::State<Shared>, payload: MediaQuery) -> MediaPage {
     let active = core.engine.active_recording();
+    let settings = core.settings.lock().unwrap().clone();
     let archived = core.archive.entries();
     let mut catalogue = core.catalogue.lock().unwrap();
     let library = core.library.lock().unwrap();
     let media: Vec<_> = catalogue.entries(&core.engine).filter(|entry| active.as_deref() != Some(&entry.path))
-        .map(|entry| MediaView::new(entry, &library, false, true))
-        .chain(archived.iter().map(|(entry, available)| MediaView::new(entry, &library, true, *available))).collect();
+        .map(|entry| MediaView::new(entry, &library, &settings, false, true))
+        .chain(archived.iter().map(|(entry, available)| MediaView::new(entry, &library, &settings, true, *available))).collect();
     let search = payload.search.trim().to_lowercase();
     let text = if payload.kind == "screenshot" && !search.is_empty() {
         screenshot_ocr::matches(media.iter().filter(|item| item.kind == "screenshot").map(|item| (item.path, item.size, item.mtime)), &search)
@@ -187,7 +236,7 @@ mod query_tests {
         let views = media.iter().map(|item| MediaView {
             path: Path::new(&item.file), name: &item.name, size: item.size, mtime: item.mtime, kind: item.kind,
             favourite: item.favourite, archived: item.archived, available: item.available,
-            game: item.game.as_deref(), tags: &item.tags,
+            game: item.game.clone(), tags: &item.tags,
         }).collect();
         query_media(views, settings, &Default::default())
     }
@@ -200,6 +249,36 @@ mod query_tests {
             favourite: index == 0, game: None,
             tags: if index == 0 { vec!["First".into()] } else { Vec::new() },
         }
+    }
+
+    #[test]
+    fn library_groups_old_recordings_and_renamed_sources_with_their_folders() {
+        let mut settings = Settings::defaults(Path::new("output"), 1920, 1080);
+        settings.capture_card_device = "Elgato 4K X:path".into();
+        settings.source_names.insert("veyra".into(), "My Veyra clips".into());
+        let group = |file: &str, name: &str, remembered: Option<&str>| {
+            let source = original_source(Path::new(file), name, remembered).unwrap();
+            source_group(&settings, source)
+        };
+        assert_eq!(group("Clips/Veyra 2.2.5/Veyra 2.2.5_2026-12-01_00-00-00.mp4",
+            "Veyra 2.2.5_2026-12-01_00-00-00.mp4", None), "My Veyra clips");
+        assert_eq!(group("Clips/My Veyra clips/Highlight.mp4", "Highlight.mp4", Some("Veyra 2.2.3")), "My Veyra clips");
+        assert_eq!(group("Recordings/Elgato 4K X/CaptureCard_2026-11-23_00-00-00.mp4",
+            "CaptureCard_2026-11-23_00-00-00.mp4", None), "Elgato 4K X");
+        assert_eq!(group("Clips/LarpCity_2026-12-02_00-00-00.mp4",
+            "Americas  LarpCity v1.3.0 51 fps 19.6 msframe 11 drawsframe_2026-12-02_00-00-00.mp4", None), "Americas LarpCity");
+    }
+
+    #[test]
+    fn cleanup_preview_and_enforcement_use_the_same_protected_candidates() {
+        let stored = |name, modified, favourite| StoredClip {
+            path: PathBuf::from(name), size: 1_000_000_000, modified, favourite,
+        };
+        let day = 86_400_000.0;
+        let inventory = vec![stored("age", day, false), stored("protected", day, true),
+            stored("size", 3.0 * day, false), stored("newest", 4.0 * day, false)];
+        let rules = CleanupRules { limit_gb: 2.0, days: 3, keep_tagged: true };
+        assert_eq!(cleanup_candidates(inventory, &rules, 5.0 * day), [PathBuf::from("age"), PathBuf::from("size")]);
     }
 
     #[test]
@@ -277,12 +356,9 @@ pub(crate) fn list_media(core: &Core) -> Vec<Media> {
 
 pub(crate) fn list_media_with(core: &Core, include_archive: bool) -> Vec<Media> {
     let active = core.engine.active_recording();
+    let settings = core.settings.lock().unwrap().clone();
     let library = core.library.lock().unwrap().clone();
-    let make = |entry: &catalogue::FileEntry, archived, available| Media {
-        file: entry.path.to_string_lossy().into_owned(), favourite: library.favourites.contains(&entry.name),
-        game: library.games.get(&entry.name).cloned(), tags: library.tags.get(&entry.name).cloned().unwrap_or_default(),
-        name: entry.name.clone(), size: entry.size, mtime: entry.modified, kind: entry.kind, archived, available,
-    };
+    let make = |entry: &catalogue::FileEntry, archived, available| MediaView::new(entry, &library, &settings, archived, available).materialize();
     let mut catalogue = core.catalogue.lock().unwrap();
     let mut media: Vec<_> = catalogue.entries(&core.engine).filter(|entry| active.as_deref() != Some(&entry.path))
         .map(|entry| make(entry, false, true)).collect();
@@ -309,27 +385,73 @@ pub(crate) fn kept_by_rules(media: &Media, keep_tagged: bool) -> bool {
     media.favourite || (keep_tagged && media.tags.iter().any(|t| t != AUTO_TAG))
 }
 
-pub(crate) fn enforce_storage_rules(core: &Shared) {
-    let (limit_gb, days, keep_tagged) = {
-        let settings = core.settings.lock().unwrap();
-        (settings.storage_limit_gb, settings.delete_after_days, settings.keep_tagged)
-    };
-    if limit_gb <= 0.0 && days <= 0 {
-        return;
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct CleanupRules {
+    limit_gb: f64,
+    days: i64,
+    keep_tagged: bool,
+}
+
+impl From<&Settings> for CleanupRules {
+    fn from(settings: &Settings) -> Self {
+        Self { limit_gb: settings.storage_limit_gb, days: settings.delete_after_days, keep_tagged: settings.keep_tagged }
     }
-    let _one_at_a_time = core.storage_lock.lock().unwrap();
-    let archive_cutoff = core.studio.archive_config().map(|(_, days)| now_ms() - days as f64 * 86_400_000.0);
-    let clips: Vec<StoredClip> = list_media_with(core, false).into_iter().map(|m| StoredClip {
-        path: PathBuf::from(&m.file),
-        size: m.size,
-        modified: m.mtime,
-        favourite: kept_by_rules(&m, keep_tagged) || core.studio.keep_local(Path::new(&m.file)) || archive_cutoff.is_some_and(|cutoff| m.mtime <= cutoff),
-    }).collect();
-    let mut chosen = if days > 0 { older_than(&clips, days, now_ms()) } else { Vec::new() };
-    if limit_gb > 0.0 {
+}
+
+fn cleanup_candidates(clips: Vec<StoredClip>, rules: &CleanupRules, now: f64) -> Vec<PathBuf> {
+    let mut chosen = if rules.days > 0 { older_than(&clips, rules.days, now) } else { Vec::new() };
+    if rules.limit_gb > 0.0 {
         let left = clips.into_iter().filter(|c| !chosen.contains(&c.path)).collect();
-        chosen.extend(over_limit(left, (limit_gb * 1e9) as u64));
+        chosen.extend(over_limit(left, (rules.limit_gb * 1e9) as u64));
     }
+    chosen
+}
+
+fn cleanup_inventory(core: &Core, rules: &CleanupRules, now: f64) -> Vec<(StoredClip, Option<&'static str>)> {
+    let archive_cutoff = core.studio.archive_config().map(|(_, days)| now - days as f64 * 86_400_000.0);
+    list_media_with(core, false).into_iter().map(|item| {
+        let path = PathBuf::from(&item.file);
+        let protected = if item.favourite { Some("Favourite") }
+            else if kept_by_rules(&item, rules.keep_tagged) { Some("Tagged") }
+            else if core.studio.keep_local(&path) { Some("Keep on this PC") }
+            else if archive_cutoff.is_some_and(|cutoff| item.mtime <= cutoff) { Some("Eligible for archiving") }
+            else { None };
+        (StoredClip { path, size: item.size, modified: item.mtime, favourite: protected.is_some() }, protected)
+    }).collect()
+}
+
+#[tauri::command(async)]
+pub fn preview_storage_cleanup(core: tauri::State<Shared>, payload: CleanupRules) -> Value {
+    let _settings = core.restart_lock.lock().unwrap();
+    let _storage = core.storage_lock.lock().unwrap();
+    let folder = PathBuf::from(&core.settings.lock().unwrap().output_dir);
+    let free = folder.ancestors().find(|path| path.exists()).and_then(win32::free_bytes);
+    let now = now_ms();
+    let inventory = cleanup_inventory(&core, &payload, now);
+    let eligible = cleanup_candidates(inventory.iter().map(|(item, _)| item.clone()).collect(), &payload, now);
+    let eligible: std::collections::HashSet<_> = eligible.into_iter().collect();
+    let mut scheduled = Vec::new();
+    let mut protected = Vec::new();
+    let mut scheduled_bytes = 0u64;
+    for (item, reason) in inventory {
+        if let Some(reason) = reason {
+            protected.push(json!({ "file": item.path, "bytes": item.size, "reason": reason }));
+        } else if eligible.contains(&item.path) {
+            scheduled_bytes = scheduled_bytes.saturating_add(item.size);
+            scheduled.push(json!({ "file": item.path, "bytes": item.size }));
+        }
+    }
+    json!({ "folder": folder, "freeBytes": free, "scheduledBytes": scheduled_bytes, "scheduled": scheduled, "protected": protected })
+}
+
+pub(crate) fn enforce_storage_rules(core: &Shared) {
+    let rules = CleanupRules::from(&*core.settings.lock().unwrap());
+    if rules.limit_gb <= 0.0 && rules.days <= 0 { return; }
+    let _one_at_a_time = core.storage_lock.lock().unwrap();
+    let now = now_ms();
+    let inventory = cleanup_inventory(core, &rules, now);
+    let chosen = cleanup_candidates(inventory.into_iter().map(|(item, _)| item).collect(), &rules, now);
     let mut removed = 0;
     for path in chosen {
         match remove_media(core, &path) {

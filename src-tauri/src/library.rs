@@ -96,7 +96,7 @@ pub fn clean_tags(typed: &[String]) -> Vec<String> {
 /// Turns what someone typed into a safe file name, or says why it can't be one.
 pub fn clean_file_stem(typed: &str) -> Result<String, String> {
     let kept: String = typed.chars().filter(|c| !r#"<>:"/\|?*%"#.contains(*c) && !c.is_control()).take(MAX_NAME_CHARS).collect();
-    let stem = kept.trim().trim_end_matches('.').trim().to_string();
+    let stem = kept.trim_start().trim_end_matches(|c: char| c == '.' || c.is_whitespace()).to_string();
     if stem.is_empty() {
         return Err("Type a name for this clip".into());
     }
@@ -110,6 +110,7 @@ pub fn clean_file_stem(typed: &str) -> Result<String, String> {
     Ok(stem)
 }
 
+#[derive(Clone)]
 pub struct StoredClip {
     pub path: PathBuf,
     pub size: u64,

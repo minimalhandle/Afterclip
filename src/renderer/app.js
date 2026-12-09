@@ -232,7 +232,7 @@ function renderCaptureSource() {
   button.disabled = replay.disabled || (replay.value !== '' && !status.buffering);
   button.title = !settings.captureCardDevice ? 'Choose a capture card in Video settings.'
     : status.recording ? 'Stop recording before switching sources.'
-      : replay.value === '' ? 'Switching restarts capture and clears the buffer.'
+      : replay.value === '' ? settings.keepSwitchReplay ? 'Keep a temporary replay from the previous source.' : 'Switching restarts capture and clears the buffer.'
         : status.buffering ? 'Save a replay before switching sources.' : 'There is no replay buffer to save.';
 }
 
@@ -283,7 +283,7 @@ const parseName = (name) => {
   const stem = name.replace(/\.[^.]+$/, '');
   const m = /^(.*?)_(\d{4}-\d{2}-\d{2})_(\d{2})-(\d{2})/.exec(stem);
   if (!m) return { game: stem };
-  return { game: /^(Clip|Recording|Screenshot)$/.test(m[1]) ? 'Desktop' : m[1].replace(/^(Merged|Edit)$/, '$1 clip') };
+  return { game: /^(Clip|Recording|Screenshot)$/.test(m[1]) ? 'Desktop' : m[1].replace(/^(Merged|Edit)$/, '$1 clip'), automatic: true };
 };
 
 function timeAgo(ms) {
@@ -501,6 +501,8 @@ function renderGameFilter(games) {
   });
   select.replaceChildren(...options);
   select.value = games.includes(chosen) ? chosen : '';
+  $('rename-source').hidden = !select.value || ['Desktop', 'Merged clip', 'Edit clip'].includes(select.value);
+  if (select.value !== chosen) $('rename-source-form').hidden = true;
 }
 
 /** The game session being looked over, from its card on the home page, or null. */
@@ -695,7 +697,8 @@ function renderMedia() {
     text.className = 'item-text';
     const title = document.createElement('div');
     title.className = 'item-title';
-    const shownName = parseName(m.name).game;
+    const parsed = parseName(m.name);
+    const shownName = parsed.automatic ? m.game ?? parsed.game : parsed.game;
     title.textContent = shownName;
     const sub = document.createElement('div');
     sub.className = 'item-sub';
@@ -816,6 +819,7 @@ async function refresh() {
   const state = await api.invoke('state');
   status = state.status;
   capture = state.capture;
+  $('previous-switch-replay').hidden = !state.previousSwitchReplay;
   activeProfile = state.activeProfile ?? null;
   activeBuffer = state.activeBufferSeconds ?? null;
   update = state.update ?? update;
@@ -1025,7 +1029,7 @@ function renderCard() {
   const on = $('captureCard').checked;
   device.disabled = !on || !device.value;
   sound.disabled = !on || !device.value;
-  for (const id of ['cardResolution', 'cardFps', 'cardBitrateKbps', 'cardHdr', 'cardAudioOwnTrack', 'cardPauseWithoutSignal']) $(id).disabled = !on;
+  for (const id of ['cardResolution', 'cardFps', 'cardBitrateKbps', 'cardHdr', 'cardAudioOwnTrack', 'cardPauseWithoutSignal', 'keepSwitchReplay']) $(id).disabled = !on;
   $('cardHdr').checked = settings.cardHdr;
   $('cardAudioOwnTrack').checked = settings.cardAudioOwnTrack;
   $('cardPauseWithoutSignal').checked = settings.cardPauseWithoutSignal;
@@ -2058,7 +2062,7 @@ function fillForm() {
 
 const SWITCHES = ['gameAudio', 'gameAudioOwnTrack', 'runAsAdmin', 'toastEnabled', 'beepEnabled', 'launchOnStartup', 'startMinimized', 'closeToTray', 'autoUpdate',
   'bufferOnlyInGames', 'cameraEnabled', 'verticalFaceCam', 'pushToTalk', 'gameFolders', 'remoteStreamDeck', 'verticalMode', 'evenAudio', 'autoClip', 'keepTagged',
-  'diskBuffer', 'freeMemoryInGames', 'hdrCapture', 'weeklyReel', 'captureCard', 'extendOnDoublePress', 'isolatedWebcam', 'pauseableRecording', 'recordingOnly'];
+  'diskBuffer', 'freeMemoryInGames', 'hdrCapture', 'weeklyReel', 'captureCard', 'extendOnDoublePress', 'isolatedWebcam', 'pauseableRecording', 'recordingOnly', 'keepSwitchReplay'];
 const TYPING_DELAY_MS = 1000; // Long enough to finish typing, because a restart clears the buffer.
 const NOTE_DEFAULT = 'Changes save automatically.';
 let saveTimer = null;
@@ -2265,7 +2269,9 @@ api.on('feedback', (f) => {
     showBanner(`Your weekly reel is ready: ${f.clips} clips, ${Math.floor(total / 60)}:${String(total % 60).padStart(2, '0')}. It's tagged #reel.`, 'good');
   } else if (f.kind === 'card' && f.ok) {
     const source = f.cardOn ? 'Recording the capture card' : 'Recording this PC';
-    showBanner(f.replaySaved ? `Replay saved. ${source}.` : source, 'good');
+    const detail = f.replayKept ? 'Previous replay available for five minutes.' : f.replayError;
+    const message = f.replaySaved ? `Replay saved. ${source}.` : detail ? `${source}. ${detail}` : source;
+    showBanner(message, f.replayError ? 'bad' : 'good');
   } else if (f.kind === 'camera' && f.ok) {
     showBanner(f.cameraOn ? 'Webcam is on' : 'Webcam is off', 'good');
   } else if (f.kind === 'favourite' && f.ok) {
@@ -2299,7 +2305,29 @@ $('library-search').oninput = () => {
     if (active()) indexScreenshotText(active, showBanner);
   }, 140);
 };
-$('library-game').onchange = () => loadMedia(0);
+$('library-game').onchange = () => {
+  $('rename-source-form').hidden = true;
+  loadMedia(0);
+};
+$('rename-source').onclick = () => {
+  $('source-name').value = $('library-game').value;
+  $('rename-source-form').hidden = false;
+  $('source-name').select();
+};
+$('cancel-source-name').onclick = () => { $('rename-source-form').hidden = true; };
+$('rename-source-form').onsubmit = async (event) => {
+  event.preventDefault();
+  const source = $('library-game').value;
+  const name = $('source-name').value.trim();
+  $('save-source-name').disabled = true;
+  try {
+    await api.invoke('rename-source', { source, name });
+    $('rename-source-form').hidden = true;
+    await loadMedia(0);
+    showBanner('Group name saved. Use Tools to move existing files into its folder.', 'good');
+  } catch (error) { showBanner(errorText(error), 'bad'); }
+  finally { $('save-source-name').disabled = false; }
+};
 $('library-tag').onchange = () => loadMedia(0);
 $('library-sort').onchange = () => loadMedia(0);
 $('library-prev').onclick = () => loadMedia(Math.max(0, page.offset - PAGE_SIZE));
@@ -2473,6 +2501,7 @@ for (const id of ['cardResolution', 'cardFps', 'cardBitrateKbps']) $(id).onchang
 $('cardAudioOwnTrack').onchange = () => scheduleSave();
 $('cardHdr').onchange = () => scheduleSave();
 $('cardPauseWithoutSignal').onchange = () => scheduleSave();
+$('keepSwitchReplay').onchange = () => scheduleSave();
 for (const id of ['resolution', 'frameRate', 'bitrateKbps', 'encoderPreset', 'multipass', 'codec']) $(id).onchange = videoFieldChanged;
 $('runAsAdmin').onchange = async () => {
   const on = $('runAsAdmin').checked;
@@ -2517,6 +2546,16 @@ $('switch-capture-source').onclick = async () => {
     switchingCaptureSource = false;
     renderCaptureSource();
   }
+};
+$('save-previous-replay').onclick = async () => {
+  const button = $('save-previous-replay');
+  button.disabled = true;
+  try {
+    await api.invoke('save-previous-replay');
+    $('previous-switch-replay').hidden = true;
+    showBanner('Previous replay saved.', 'good');
+  } catch (error) { showBanner(errorText(error), 'bad'); }
+  finally { button.disabled = false; }
 };
 $('open-editor').onclick = () => api.invoke('open-editor', []);
 // More than this is too long to trim comfortably in one go.
@@ -2607,6 +2646,8 @@ $('clear-selected').onclick = () => { selected.clear(); renderMedia(); };
 $('open-studio').onclick = () => api.invoke('open-studio').catch((error) => showBanner(errorText(error), 'bad'));
 $('batch-selected').onclick = () => api.invoke('open-studio', [...selected.keys()]).catch((error) => showBanner(errorText(error), 'bad'));
 api.on('studio-import', () => refresh());
+api.on('library-moved', () => { refresh(); if (libraryOpen) loadSessionHistory(); });
+api.on('switch-replay-expired', () => { $('previous-switch-replay').hidden = true; });
 $('restart-admin').onclick = () => api.invoke('restart-admin').catch((e) => showBanner(errorText(e), 'bad'));
 $('audio-missing-fix').onclick = () => { showView('settings'); showPane('audio'); };
 $('card-preview').onclick = () => $('card-preview').classList.toggle('big');

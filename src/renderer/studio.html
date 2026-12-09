@@ -93,6 +93,27 @@
     <button id="audio-test" class="small primary">Test four seconds of audio</button>
     <div id="audio-results" class="studio-list"></div>
   </section>
+  <section class="studio-card" id="folder-organizer">
+    <h2>Reorganize existing files</h2>
+    <div class="row wrap">
+      <button id="preview-folder-moves" class="small">Preview folder moves</button>
+      <button id="apply-folder-moves" class="small primary" disabled>Move files</button>
+    </div>
+    <p id="folder-move-summary" class="note" role="status"></p>
+    <div id="folder-move-list" class="studio-list"></div>
+  </section>
+  <section class="studio-card" id="storage-cleanup-preview">
+    <h2>Storage cleanup preview</h2>
+    <p class="note">Try rules without applying them. Use 0 to turn a rule off in this preview.</p>
+    <form id="cleanup-rules" class="row wrap">
+      <label>Storage limit <input id="cleanup-size" type="number" min="0" step="any" value="0" required> GB</label>
+      <label>Older than <input id="cleanup-days" type="number" min="0" value="0" required> days</label>
+      <label><input id="cleanup-keep-tagged" type="checkbox"> Keep tagged clips</label>
+      <button id="preview-cleanup" class="small">Preview cleanup</button>
+    </form>
+    <p id="cleanup-summary" class="note" role="status"></p>
+    <div id="cleanup-list" class="studio-list"></div>
+  </section>
 </main>
 <script src="bridge.js"></script>
 <script src="studio.js"></script>

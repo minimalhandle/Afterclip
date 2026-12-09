@@ -1,4 +1,5 @@
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -270,6 +271,10 @@ pub struct Settings {
     pub vertical_face_cam: bool,
     /// Saves into a folder for each game, inside Clips, Recordings and Screenshots.
     pub game_folders: bool,
+    #[serde(default)]
+    pub source_names: BTreeMap<String, String>,
+    #[serde(default)]
+    pub keep_switch_replay: bool,
     /// Warns when the save location has less than this free. 0 never warns.
     pub low_space_warn_gb: f64,
     /// Captures in 9:16 for phones: the middle of the game, with the webcam across the top. The resolution
@@ -434,6 +439,8 @@ impl Settings {
             camera_size: 22,
             vertical_face_cam: true,
             game_folders: false,
+            source_names: BTreeMap::new(),
+            keep_switch_replay: false,
             low_space_warn_gb: 10.0,
             vertical_mode: false,
             remote_stream_deck: false,
@@ -503,6 +510,16 @@ impl Settings {
     pub fn card(&self) -> Option<(&str, &str)> {
         (self.records_card() && !self.test_pattern)
             .then_some((self.capture_card_device.as_str(), self.capture_card_audio.as_str()))
+    }
+
+    pub(crate) fn source_name<'a>(&'a self, source: &'a str) -> &'a str {
+        self.source_names.get(&source.to_lowercase()).map_or(source, String::as_str)
+    }
+
+    pub(crate) fn knows_card_name(&self, name: &str) -> bool {
+        std::iter::once(self.capture_card_device.as_str())
+            .chain(self.capture_presets.iter().map(|preset| preset.capture_card_device.as_str()))
+            .any(|device| !device.is_empty() && crate::engine::card_model(device).eq_ignore_ascii_case(name))
     }
 
     /// These settings with the card's own resolution, frame rate and quality, while a card is recorded.
@@ -658,6 +675,13 @@ impl Settings {
     }
 
     pub fn sanitized(mut self) -> Self {
+        self.source_names.retain(|key, name| !key.is_empty() && crate::library::clean_file_stem(name).as_ref() == Ok(name));
+        for device in std::iter::once(self.capture_card_device.as_str())
+            .chain(self.capture_presets.iter().map(|preset| preset.capture_card_device.as_str()))
+            .filter(|device| !device.is_empty()) {
+            let name = crate::engine::card_model(device);
+            self.source_names.entry(name.to_lowercase()).or_insert(name);
+        }
         self.storage_limit_gb = self.storage_limit_gb.max(0.0);
         self.delete_after_days = self.delete_after_days.max(0);
         // Moves a webhook from before 1.4.0 into the list.

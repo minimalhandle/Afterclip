@@ -30,6 +30,8 @@ function settings() {
     diskBuffer: false, encoder: 'auto', encoderPreset: 'p3', evenAudio: true, extendOnDoublePress: true, fps: 60,
     frameRate: '60', freeMemoryInGames: true, gameAudio: true, gameAudioOwnTrack: false, gameAudioVolume: 1,
     gameFolders: false,
+    sourceNames: {},
+    keepSwitchReplay: false,
     gameProfiles: [{ exe: 'skylinedrift.exe', name: 'Skyline Drift', autoRecord: true }],
     hdrCapture: false, height: 1080, isolatedWebcam: false, keepTagged: false, launchOnStartup: true, lowSpaceWarnGb: 10,
     manualTarget: null, markerClipSeconds: 30, markerHotkey: 'Alt+Shift+K', markerKeys: [], micHotkey: 'Alt+Shift+M',

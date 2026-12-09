@@ -27,23 +27,70 @@ pub struct Bookmark {
     pub title: String,
 }
 
-#[derive(Clone, Serialize)]
+#[derive(Clone, Copy, Deserialize, PartialEq, Serialize)]
+#[serde(rename_all = "lowercase")]
+enum JobStatus { Waiting, Running, Done, Failed }
+
+#[derive(Clone, Deserialize, Serialize)]
 struct Job {
     id: u64,
     file: String,
     recipe: String,
-    status: &'static str,
+    status: JobStatus,
     detail: String,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(default, rename_all = "camelCase")]
+struct BatchQueue {
+    jobs: VecDeque<Job>,
+    paused: bool,
+    pause_in_game: bool,
+}
+
+impl Default for BatchQueue {
+    fn default() -> Self {
+        Self { jobs: VecDeque::new(), paused: false, pause_in_game: true }
+    }
+}
+
+impl BatchQueue {
+    fn load(path: &Path) -> Self {
+        let mut queue: Self = json_file::read(path, |bytes| serde_json::from_slice(bytes).ok()).unwrap_or_default();
+        for job in queue.jobs.iter_mut().filter(|job| job.status == JobStatus::Running) {
+            // A render or upload may already have finished before the interruption was recorded.
+            job.status = JobStatus::Failed;
+            job.detail = "Interrupted. Check for an existing output before retrying.".into();
+        }
+        queue
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn batch_queue_recovers_waiting_jobs_without_repeating_completed_or_interrupted_jobs() {
+    let path = std::env::temp_dir().join(format!("afterclip-batch-test-{}.json", std::process::id()));
+    let statuses = [JobStatus::Done, JobStatus::Running, JobStatus::Waiting];
+    let jobs = statuses.into_iter().enumerate().map(|(id, status)| Job {
+        id: id as u64, file: format!("clip-{id}.mp4"), recipe: "Discord".into(), status, detail: String::new(),
+    }).collect();
+    let initial = BatchQueue { jobs, paused: true, pause_in_game: false };
+    fs::write(&path, serde_json::to_vec(&initial).unwrap()).unwrap();
+    let restored = BatchQueue::load(&path);
+    fs::remove_file(&path).unwrap();
+    assert!(restored.paused && !restored.pause_in_game);
+    assert!(restored.jobs[0].status == JobStatus::Done);
+    assert!(restored.jobs[1].status == JobStatus::Failed);
+    assert!(restored.jobs[1].detail.contains("before retrying"));
+    assert!(restored.jobs[2].status == JobStatus::Waiting);
 }
 
 pub struct Studio {
     prefs: Mutex<Preferences>,
-    jobs: Mutex<VecDeque<Job>>,
+    batch: Mutex<BatchQueue>,
     queue_changed: Condvar,
     batch_selection: Mutex<Vec<String>>,
     next_job: AtomicU64,
-    paused: AtomicBool,
-    pause_in_game: AtomicBool,
     transfer: Mutex<Option<Arc<AtomicBool>>>,
     checkpoint_lock: Mutex<()>,
 }
@@ -64,21 +111,28 @@ impl Studio {
         self.edit(|prefs| { prefs.archive_keep_local.insert(path); })
     }
 
+    pub(crate) fn rename_kept_local(&self, old: &Path, new: &Path) -> Result<(), String> {
+        if !self.keep_local(old) { return Ok(()); }
+        self.edit(|prefs| {
+            if prefs.archive_keep_local.remove(old) { prefs.archive_keep_local.insert(new.to_path_buf()); }
+        })
+    }
+
     pub(crate) fn set_archive(&self, folder: Option<PathBuf>, days: u32) -> Result<(), String> {
         self.edit(|prefs| { prefs.archive_folder = folder; prefs.archive_days = days; })
     }
 
     pub fn load() -> Self {
         let prefs = json_file::read(&dir().join("settings.json"), |data| serde_json::from_slice(data).ok()).unwrap_or_default();
+        let batch = BatchQueue::load(&dir().join("batch.json"));
+        let next_job = batch.jobs.iter().map(|job| job.id).max().unwrap_or_default().saturating_add(1);
         preserve_previous();
         Self {
             prefs: Mutex::new(prefs),
-            jobs: Mutex::new(VecDeque::new()),
+            batch: Mutex::new(batch),
             queue_changed: Condvar::new(),
             batch_selection: Mutex::new(Vec::new()),
-            next_job: AtomicU64::new(1),
-            paused: AtomicBool::new(false),
-            pause_in_game: AtomicBool::new(true),
+            next_job: AtomicU64::new(next_job),
             transfer: Mutex::new(None),
             checkpoint_lock: Mutex::new(()),
         }
@@ -95,8 +149,41 @@ impl Studio {
     }
 
     pub(crate) fn wake_queue(&self) {
-        let _jobs = self.jobs.lock().unwrap();
+        let _batch = self.batch.lock().unwrap();
         self.queue_changed.notify_one();
+    }
+
+    fn save_batch(batch: &BatchQueue) -> Result<(), String> {
+        fs::create_dir_all(dir()).map_err(|error| error.to_string())?;
+        json_file::write(&dir().join("batch.json"), batch, |bytes| serde_json::from_slice::<BatchQueue>(bytes).is_ok())
+            .map_err(|error| format!("Could not save the export queue: {error}"))
+    }
+
+    fn edit_batch<T>(&self, edit: impl FnOnce(&mut BatchQueue) -> Result<T, String>) -> Result<T, String> {
+        let mut batch = self.batch.lock().unwrap();
+        let mut updated = batch.clone();
+        let result = edit(&mut updated)?;
+        Self::save_batch(&updated)?;
+        *batch = updated;
+        self.queue_changed.notify_one();
+        Ok(result)
+    }
+
+    pub(crate) fn rename_batch_file(&self, old: &Path, new: &Path) -> Result<(), String> {
+        let mut batch = self.batch.lock().unwrap();
+        if batch.jobs.iter().any(|job| Path::new(&job.file) == old) {
+            let mut updated = batch.clone();
+            for job in updated.jobs.iter_mut().filter(|job| Path::new(&job.file) == old) {
+                job.file = new.to_string_lossy().into_owned();
+            }
+            Self::save_batch(&updated)?;
+            *batch = updated;
+        }
+        drop(batch);
+        for file in self.batch_selection.lock().unwrap().iter_mut().filter(|file| Path::new(file.as_str()) == old) {
+            *file = new.to_string_lossy().into_owned();
+        }
+        Ok(())
     }
 }
 
@@ -643,75 +730,70 @@ pub fn enqueue_batch(core: tauri::State<Shared>, payload: Batch) -> Result<(), S
             return Err("Select video clips only.".into());
         }
     }
-    let mut jobs = core.studio.jobs.lock().unwrap();
-    while jobs.len() + payload.files.len() > 200 {
-        let Some(index) = jobs
-            .iter()
-            .position(|job| matches!(job.status, "done" | "failed"))
-        else {
-            return Err("The queue is full.".into());
-        };
-        jobs.remove(index);
-    }
-    for file in payload.files {
-        let id = core.studio.next_job.fetch_add(1, Ordering::Relaxed);
-        jobs.push_back(Job {
-            id,
-            file,
-            recipe: payload.recipe.clone(),
-            status: "waiting",
-            detail: String::new(),
-        });
-    }
-    core.studio.queue_changed.notify_one();
-    Ok(())
+    core.studio.edit_batch(|batch| {
+        while batch.jobs.len() + payload.files.len() > 200 {
+            let Some(index) = batch.jobs.iter().position(|job| matches!(job.status, JobStatus::Done | JobStatus::Failed)) else {
+                return Err("The queue is full.".into());
+            };
+            batch.jobs.remove(index);
+        }
+        for file in payload.files {
+            batch.jobs.push_back(Job {
+                id: core.studio.next_job.fetch_add(1, Ordering::Relaxed),
+                file, recipe: payload.recipe.clone(), status: JobStatus::Waiting, detail: String::new(),
+            });
+        }
+        Ok(())
+    })
 }
 
 #[tauri::command]
-pub fn control_batch(core: tauri::State<Shared>, payload: (bool, bool, Option<u64>)) {
-    let mut jobs = core.studio.jobs.lock().unwrap();
-    core.studio.paused.store(payload.0, Ordering::Relaxed);
-    core.studio
-        .pause_in_game
-        .store(payload.1, Ordering::Relaxed);
-    if let Some(id) = payload.2 {
-        if let Some(job) = jobs.iter_mut().find(|j| j.id == id && j.status == "failed")
-        {
-            job.status = "waiting";
+pub fn control_batch(core: tauri::State<Shared>, payload: (bool, bool, Option<u64>)) -> Result<(), String> {
+    core.studio.edit_batch(|batch| {
+        batch.paused = payload.0;
+        batch.pause_in_game = payload.1;
+        if let Some(job) = batch.jobs.iter_mut().find(|job| Some(job.id) == payload.2 && job.status == JobStatus::Failed) {
+            job.status = JobStatus::Waiting;
             job.detail.clear();
         }
-    }
-    core.studio.queue_changed.notify_one();
+        Ok(())
+    })
 }
 
 pub fn watch_queue(core: Shared) {
     let studio = &core.studio;
     loop {
-        let jobs = studio.jobs.lock().unwrap();
-        let jobs = studio.queue_changed.wait_while(jobs, |jobs| {
+        let batch = studio.batch.lock().unwrap();
+        let batch = studio.queue_changed.wait_while(batch, |batch| {
             !core.quitting.load(Ordering::Relaxed)
-                && (studio.paused.load(Ordering::Relaxed) || !jobs.iter().any(|job| job.status == "waiting"))
+                && (batch.paused || !batch.jobs.iter().any(|job| job.status == JobStatus::Waiting))
         }).unwrap();
         if core.quitting.load(Ordering::Relaxed) { return; }
-        drop(jobs);
-        let blocked_by_capture = studio.pause_in_game.load(Ordering::Relaxed) && on_game_or_recording(&core);
+        let pause_in_game = batch.pause_in_game;
+        drop(batch);
+        let blocked_by_capture = pause_in_game && on_game_or_recording(&core);
         let slot = (!blocked_by_capture).then(heavy_work::try_background).flatten();
         let Some(_slot) = slot else {
             // Only a pending job needs to retry while gameplay or another worker owns the slot.
-            let jobs = studio.jobs.lock().unwrap();
-            drop(studio.queue_changed.wait_timeout(jobs, Duration::from_millis(500)).unwrap());
+            let batch = studio.batch.lock().unwrap();
+            drop(studio.queue_changed.wait_timeout(batch, Duration::from_millis(500)).unwrap());
             continue;
         };
-        let job = {
-            let mut queue = studio.jobs.lock().unwrap();
-            if studio.paused.load(Ordering::Relaxed) || core.quitting.load(Ordering::Relaxed) { continue; }
-            queue.iter_mut().find(|j| j.status == "waiting").map(|job| {
-                job.status = "running";
+        let job = match studio.edit_batch(|batch| {
+            if batch.paused || core.quitting.load(Ordering::Relaxed) { return Ok(None); }
+            Ok(batch.jobs.iter_mut().find(|job| job.status == JobStatus::Waiting).map(|job| {
+                job.status = JobStatus::Running;
                 job.clone()
-            })
-        };
-        let Some(job) = job else {
-            continue;
+            }))
+        }) {
+            Ok(Some(job)) => job,
+            Ok(None) => continue,
+            Err(error) => {
+                core.log_ui(&error);
+                drop(_slot);
+                thread::sleep(Duration::from_secs(5));
+                continue;
+            }
         };
         let result = run_share_with_slot(
             &core,
@@ -729,24 +811,19 @@ pub fn watch_queue(core: Shared) {
                 precise: false,
             },
         );
-        if let Some(entry) = core
-            .studio
-            .jobs
-            .lock()
-            .unwrap()
-            .iter_mut()
-            .find(|j| j.id == job.id)
-        {
+        let mut batch = studio.batch.lock().unwrap();
+        if let Some(entry) = batch.jobs.iter_mut().find(|entry| entry.id == job.id) {
             match result {
                 Ok(output) => {
-                    entry.status = "done";
+                    entry.status = JobStatus::Done;
                     entry.detail = output.unwrap_or_else(|| "Sent to Discord".into());
                 }
                 Err(error) => {
-                    entry.status = "failed";
+                    entry.status = JobStatus::Failed;
                     entry.detail = error;
                 }
             }
+            if let Err(error) = Studio::save_batch(&batch) { core.log_ui(&error); }
         }
     }
 }
@@ -759,6 +836,7 @@ pub fn watch_tools(core: Shared) {
             let prefs = core.studio.prefs.lock().unwrap();
             (prefs.watch_folder.clone(), prefs.recovery_seconds, prefs.recovery_mb)
         };
+        switch_replay::expire(&core);
         imports.scan(&core, watch_folder);
         if recovery_seconds > 0 && core.engine.status().state == "error" {
             if let Ok(_lock) = core.studio.checkpoint_lock.try_lock() {
@@ -789,23 +867,22 @@ pub fn studio_state(core: tauri::State<Shared>) -> Value {
     let recovery = restorable_replay()
         .and_then(|file| fs::metadata(file).ok())
         .map(|meta| modified_ms(&meta));
-    let recipes: Vec<_> = core
-        .settings
-        .lock()
-        .unwrap()
-        .share_recipes
-        .iter()
-        .map(|r| r.name.clone())
-        .collect();
-    let prefs = state.prefs.lock().unwrap();
-    let public = json!({ "recoverySeconds": prefs.recovery_seconds, "recoveryMb": prefs.recovery_mb,
-        "watchFolder": prefs.watch_folder, "archiveFolder": prefs.archive_folder, "archiveDays": prefs.archive_days });
+    let (recipes, storage_rules) = {
+        let settings = core.settings.lock().unwrap();
+        let recipes = settings.share_recipes.iter().map(|recipe| recipe.name.clone()).collect::<Vec<_>>();
+        (recipes, media::CleanupRules::from(&*settings))
+    };
+    let public = {
+        let prefs = state.prefs.lock().unwrap();
+        json!({ "recoverySeconds": prefs.recovery_seconds, "recoveryMb": prefs.recovery_mb,
+            "watchFolder": prefs.watch_folder, "archiveFolder": prefs.archive_folder, "archiveDays": prefs.archive_days })
+    };
+    let batch = state.batch.lock().unwrap();
     json!({
-        "prefs": public, "recovery": recovery, "recipes": recipes,
+        "prefs": public, "recovery": recovery, "recipes": recipes, "storageRules": storage_rules,
         "previousReplay": previous_replay().is_file(),
         "selection": *state.batch_selection.lock().unwrap(),
-        "jobs": *state.jobs.lock().unwrap(), "paused": state.paused.load(Ordering::Relaxed),
-        "pauseInGame": state.pause_in_game.load(Ordering::Relaxed),
+        "jobs": batch.jobs, "paused": batch.paused, "pauseInGame": batch.pause_in_game,
     })
 }
 

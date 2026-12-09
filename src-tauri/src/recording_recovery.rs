@@ -27,7 +27,7 @@ impl Journal {
         Ok(())
     }
 
-    fn files(&self, in_progress: Option<&Path>) -> Vec<PathBuf> {
+    pub(crate) fn files(&self, in_progress: Option<&Path>) -> Vec<PathBuf> {
         self.files.lock().unwrap().iter().filter(|path| Some(path.as_path()) != in_progress && path.is_file()).cloned().collect()
     }
 }

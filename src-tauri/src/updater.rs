@@ -157,6 +157,7 @@ pub fn install(core: &Shared) -> Result<(), String> {
     if core.engine.status().recording {
         return Err("Stop recording before updating".into());
     }
+    let _work = crate::heavy_work::try_background().ok_or("Wait for the current export or file transfer to finish before updating.")?;
     let Some((update, bytes)) = core.update_ready.lock().unwrap().take() else {
         return Err("There's no update ready to install".into());
     };
@@ -208,7 +209,7 @@ fn tick_countdown(core: &Shared) {
         return;
     }
     let allowed = core.settings.lock().unwrap().auto_update && win32::is_self_elevated() && !api::is_test_instance();
-    if !allowed || on_game_or_recording(core) {
+    if !allowed || on_game_or_recording(core) || crate::heavy_work::busy() {
         if installs_at.is_some() {
             publish(core, |s| s.installs_at = None);
         }
