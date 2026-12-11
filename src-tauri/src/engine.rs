@@ -2,7 +2,7 @@ use crate::settings::{estimate_buffer_mb, Settings};
 use crate::win32::{ActiveEndpoint, FullscreenApp};
 use serde::Serialize;
 use serde_json::{json, Value};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
 use std::os::windows::io::AsRawHandle;
@@ -148,6 +148,8 @@ pub struct Engine {
     pub(crate) recording_journal: crate::recording_recovery::Journal,
     record_control: Mutex<()>,
     game: Mutex<Option<String>>,
+    program: Mutex<Option<String>>,
+    program_names: Mutex<BTreeMap<String, String>>,
     encoder_in_use: Mutex<Option<String>>,
     /// Capture started on Windows' software renderer, which happens while a graphics driver is being installed.
     software_gpu: AtomicBool,
@@ -179,6 +181,8 @@ impl Engine {
             recording_file: Mutex::new(None),
             record_control: Mutex::new(()),
             game: Mutex::new(None),
+            program: Mutex::new(None),
+            program_names: Mutex::new(BTreeMap::new()),
             encoder_in_use: Mutex::new(None),
             software_gpu: AtomicBool::new(false),
             marker_count: AtomicU64::new(0),
@@ -219,15 +223,29 @@ impl Engine {
         self.root.join("bin").join("64bit")
     }
 
-    /// With game folders on, versions of the same game share a folder.
+    /// Files are named after the window title without a live frame-rate readout. With game folders on, versions of the
+    /// same game share a folder, and so do all of a program's titles when grouping by program.
     fn game_destination(&self, base: PathBuf, fallback: &str, settings: &Settings) -> (PathBuf, String) {
         let Some(game) = self.safe_game() else { return (base, fallback.to_string()); };
+        let name = file_title(&game);
         if !settings.game_folders {
-            return (base, game);
+            return (base, name);
         }
-        let title = game_label(&game);
+        let program = settings.groups_by_program().then(|| self.program.lock().unwrap().clone()).flatten()
+            .and_then(|exe| self.program_names.lock().unwrap().get(&exe).cloned());
+        let title = program.unwrap_or_else(|| game_label(&game));
         let folder = base.join(settings.source_name(&title));
-        (folder, game)
+        (folder, name)
+    }
+
+    /// The program file of the game being captured, in lower case, for grouping by program.
+    pub fn set_program(&self, exe: Option<String>) {
+        *self.program.lock().unwrap() = exe.map(|exe| exe.to_lowercase());
+    }
+
+    /// The group name of each known program, by its lower-case program file.
+    pub(crate) fn set_program_names(&self, names: BTreeMap<String, String>) {
+        *self.program_names.lock().unwrap() = names;
     }
 
     /// The file being recorded right now, which isn't playable until it stops.
@@ -869,6 +887,10 @@ impl Engine {
         *self.settings.lock().unwrap() = settings;
     }
 
+    pub(crate) fn set_source_names(&self, source_names: BTreeMap<String, String>) {
+        self.settings.lock().unwrap().source_names = source_names;
+    }
+
     pub fn current_settings(&self) -> Settings {
         self.settings.lock().unwrap().clone()
     }
@@ -1045,14 +1067,17 @@ impl Engine {
     }
 
     /// Files are named after the game being captured, which is what the clip list shows.
+    /// It forgets the game's program, which set_program gives again for a game found on this PC.
     pub fn set_game(&self, game: Option<String>) {
         *self.game.lock().unwrap() = game;
+        *self.program.lock().unwrap() = None;
     }
 
-    /// The captured game's name, made safe for a file or folder name.
+    /// The captured game's name without a live frame-rate readout, made safe for a file or folder name. The readout goes
+    /// first, since some are written with a colon, as in "FPS: 144", which a file name can't hold.
     fn safe_game(&self) -> Option<String> {
         let game = self.game.lock().unwrap();
-        let safe: String = game.as_deref().unwrap_or("").chars()
+        let safe: String = without_frame_rate(game.as_deref().unwrap_or("")).chars()
             // % too, because split recordings name their files through a date pattern.
             .filter(|c| !r#"<>:"/\|?*%"#.contains(*c) && !c.is_control())
             .collect();
@@ -1596,9 +1621,33 @@ pub(crate) fn game_label(title: &str) -> String {
     crate::library::clean_file_stem(&short).unwrap_or_else(|_| title.to_string())
 }
 
-/// Window titles can end with a version and a live frame-rate readout.
+/// A file name for a window title: the title without a live frame-rate readout, and with single spaces.
+/// Versions stay, since they tell files apart when game folders are off.
+fn file_title(title: &str) -> String {
+    let short = without_frame_rate(title).split_whitespace().collect::<Vec<_>>().join(" ");
+    crate::library::clean_file_stem(&short).unwrap_or_else(|_| title.to_string())
+}
+
+/// The title before `index`, without the separators that came before a version or readout.
+fn name_before(title: &str, index: usize) -> Option<&str> {
+    let name = title[..index].trim_end_matches(|c: char| c.is_whitespace() || matches!(c, '.' | '-' | '–' | '—' | '|' | ',' | ':' | '(' | '['));
+    (!name.is_empty()).then_some(name)
+}
+
+pub(crate) fn without_frame_rate(title: &str) -> &str {
+    title.match_indices(char::is_whitespace)
+        .find_map(|(index, _)| starts_frame_rate(title[index..].split_whitespace()).then(|| name_before(title, index)).flatten())
+        .unwrap_or(title)
+}
+
+/// Window titles can end with a version, a live frame-rate readout, or both.
 fn unversioned_game_title(title: &str) -> &str {
     for (index, _) in title.match_indices(char::is_whitespace) {
+        if starts_frame_rate(title[index..].split_whitespace()) {
+            if let Some(name) = name_before(title, index) {
+                return name;
+            }
+        }
         let mut suffix = title[index..].split_whitespace();
         let Some(word) = suffix.next() else { break; };
         let word = word.strip_prefix('(').and_then(|rest| rest.strip_suffix(')')).unwrap_or(word);
@@ -1615,18 +1664,33 @@ fn unversioned_game_title(title: &str) -> &str {
             continue;
         }
 
-        let version_suffix = suffix.next().is_none_or(|rate| {
-            rate.parse::<f32>().is_ok_and(|rate| rate.is_finite() && rate >= 0.0)
-                && suffix.next().is_some_and(|unit| unit.eq_ignore_ascii_case("fps"))
-        });
-        if version_suffix {
-            let name = title[..index].trim_end_matches(|c: char| c.is_whitespace() || matches!(c, '.' | '-' | '–' | '—'));
-            if !name.is_empty() {
+        if suffix.clone().next().is_none() || starts_frame_rate(suffix) {
+            if let Some(name) = name_before(title, index) {
                 return name;
             }
         }
     }
     title
+}
+
+/// Whether these words begin a live readout: "58 fps 17.2 ms/frame", "58fps", "[58 FPS]", "| 58 FPS" or "FPS: 58".
+fn starts_frame_rate<'a>(words: impl Iterator<Item = &'a str>) -> bool {
+    let words: Vec<&str> = words.take(4)
+        .map(|word| word.trim_matches(|c: char| matches!(c, '[' | ']' | '(' | ')' | '{' | '}' | '|' | ',')))
+        .filter(|word| !word.is_empty())
+        .take(2)
+        .collect();
+    let rate = |word: &str| word.parse::<f32>().is_ok_and(|rate| rate.is_finite() && rate >= 0.0);
+    let fps = |word: &str| word.eq_ignore_ascii_case("fps");
+    let glued = |word: &str| word.len() > 3 && word.is_char_boundary(word.len() - 3)
+        && fps(&word[word.len() - 3..]) && rate(&word[..word.len() - 3]);
+    let Some(first) = words.first().copied() else { return false; };
+    let second = words.get(1).copied().unwrap_or_default();
+    (rate(first) && fps(second))
+        || glued(first)
+        // A label only with a colon or equals sign, so a name like "Retro FPS 2" is left alone.
+        || (first.strip_suffix([':', '=']).is_some_and(fps) && rate(second))
+        || first.split_once([':', '=']).is_some_and(|(unit, number)| fps(unit) && rate(number))
 }
 
 /// The title:class:exe string OBS's capture sources use to find a window.
@@ -1748,6 +1812,18 @@ mod tests {
             ("Americas  LarpCity v1.3.0 15 fps 68.3 ms/frame 1 draws/frame", "Americas LarpCity"),
             ("Americas  LarpCity v1.3.0 51 fps 19.6 ms/frame 11 draws/frame", "Americas LarpCity"),
             ("Americas  LarpCity", "Americas LarpCity"),
+            ("Americas larp 58 fps 17.2 ms/frame 11 draws/frame", "Americas larp"),
+            ("Americas  LarpCity 60 FPS", "Americas LarpCity"),
+            ("Veyra - 144 fps", "Veyra"),
+            ("60 fps", "60 fps"),
+            ("Veyra 144fps", "Veyra"),
+            ("Veyra [144 FPS]", "Veyra"),
+            ("Veyra | 144 FPS | 6.9 ms", "Veyra"),
+            ("Veyra (FPS: 144)", "Veyra"),
+            ("Veyra FPS=144", "Veyra"),
+            ("Veyra v2.2 | FPS: 144", "Veyra"),
+            ("Retro FPS 2", "Retro FPS 2"),
+            ("Ultimate FPS", "Ultimate FPS"),
             ("Example Game - (V1.2+build.5)", "Example Game"),
             ("Half-Life 2", "Half-Life 2"),
             ("DiRT Rally 2.0", "DiRT Rally 2.0"),
@@ -1768,6 +1844,44 @@ mod tests {
         engine.use_settings(settings);
         engine.set_game(Some("Veyra 2.2.5".into()));
         assert_eq!(engine.video_destination(engine.clips_dir(), "Clip"), (engine.clips_dir(), "Veyra 2.2.5".into()));
+    }
+
+    #[test]
+    fn file_names_keep_versions_but_not_live_frame_rates() {
+        let root = PathBuf::from("output");
+        let engine = Engine::new(root.clone(), root, Settings::defaults(Path::new("output"), 1920, 1080), Box::new(|_| {}));
+        for (title, name) in [
+            ("Americas larp 58 fps 17.2 ms/frame 11 draws/frame", "Americas larp"),
+            ("Americas  LarpCity v1.3.0 51 fps 19.6 ms/frame 11 draws/frame", "Americas LarpCity v1.3.0"),
+            ("Veyra 2.2.5", "Veyra 2.2.5"),
+            ("60 fps", "60 fps"),
+        ] {
+            engine.set_game(Some(title.into()));
+            assert_eq!(engine.video_destination(engine.clips_dir(), "Clip").1, name, "{title}");
+        }
+    }
+
+    #[test]
+    fn game_folders_follow_the_program_unless_grouping_by_title() {
+        let root = PathBuf::from("output");
+        let mut settings = Settings::defaults(&root, 1920, 1080);
+        settings.game_folders = true;
+        assert!(settings.groups_by_program(), "grouping by program is the default");
+        let engine = Engine::new(root.clone(), root, settings.clone(), Box::new(|_| {}));
+        engine.set_program_names([("larpcity.exe".to_string(), "Americas LarpCity".to_string())].into());
+        let place = |title: &str, exe: Option<&str>| {
+            engine.set_game(Some(title.into()));
+            engine.set_program(exe.map(str::to_string));
+            engine.video_destination(engine.clips_dir(), "Clip")
+        };
+        let (folder, name) = place("Americas larp 58 fps 17.2 ms/frame", Some("LarpCity.exe"));
+        assert_eq!((folder, name.as_str()), (engine.clips_dir().join("Americas LarpCity"), "Americas larp"));
+        assert_eq!(place("Americas larp", Some("other.exe")).0, engine.clips_dir().join("Americas larp"), "an unknown program");
+        assert_eq!(place("Americas larp", None).0, engine.clips_dir().join("Americas larp"), "no program");
+
+        settings.group_by = "title".into();
+        engine.use_settings(settings);
+        assert_eq!(place("Americas larp", Some("larpcity.exe")).0, engine.clips_dir().join("Americas larp"));
     }
 
     #[test]

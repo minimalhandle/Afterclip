@@ -9,13 +9,15 @@ test('a library group can be renamed without renaming its clips', async ({ open 
   await page.click('#view-all');
   await page.selectOption('#library-game', 'Skyline Drift');
   await page.click('#rename-source');
+  await expect(page.locator('#source-name')).toBeFocused();
   await expect(page.locator('#source-name')).toHaveValue('Skyline Drift');
   await page.click('#cancel-source-name');
   await expect(page.locator('#source-name')).toBeHidden();
   await page.click('#rename-source');
-  await page.fill('#source-name', 'Drift sessions');
-  await page.click('#save-source-name');
-  expect(await waitForCall(page, 'rename-source')).toEqual({ source: 'Skyline Drift', name: 'Drift sessions' });
+  await page.fill('#source-name', 'Drift: sessions');
+  await page.press('#save-source-name', 'Enter');
+  expect(await waitForCall(page, 'rename-source')).toEqual({ source: 'Skyline Drift', name: 'Drift: sessions' });
+  await expect(page.locator('#library-game')).toHaveValue('Drift sessions');
   await expect(page.locator('#library-game option', { hasText: 'Drift sessions' })).toHaveCount(1);
   await expect(item(page, 'Drift sessions')).toBeVisible();
   expect(await callsTo(page, 'rename-clip')).toHaveLength(0);

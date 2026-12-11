@@ -295,6 +295,7 @@ fn restore_archive(core: &Core, source: &Path) -> Result<usize, Box<dyn std::err
         merged.games.extend(backup.library.games);
         merged.cameras.extend(backup.library.cameras);
         merged.kept_overlaps.extend(backup.library.kept_overlaps);
+        merged.merge_programs(backup.library.programs);
         merged.save(&core.library_file)?;
         if let Err(error) = drafts::merge_backup(backup.drafts, &files) {
             let _ = library.save(&core.library_file);

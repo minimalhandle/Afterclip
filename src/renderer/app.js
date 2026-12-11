@@ -489,9 +489,9 @@ function renderTagFilter(tags) {
 }
 
 /** The game filter only offers games you have clips of, plus whatever's chosen. */
-function renderGameFilter(games) {
+function renderGameFilter(games, preferredGroup) {
   const select = $('library-game');
-  const chosen = select.value;
+  const chosen = preferredGroup ?? select.value;
   games.sort((a, b) => a.localeCompare(b));
   const options = [['', 'All games'], ...games.map((g) => [g, g])].map(([value, label]) => {
     const o = document.createElement('option');
@@ -500,7 +500,7 @@ function renderGameFilter(games) {
     return o;
   });
   select.replaceChildren(...options);
-  select.value = games.includes(chosen) ? chosen : '';
+  select.value = games.find((game) => game.toLowerCase() === chosen.toLowerCase()) ?? '';
   $('rename-source').hidden = !select.value || ['Desktop', 'Merged clip', 'Edit clip'].includes(select.value);
   if (select.value !== chosen) $('rename-source-form').hidden = true;
 }
@@ -565,16 +565,17 @@ function mediaFilters() {
     session: sessionFilter ? [sessionFilter.startMs, sessionFilter.endMs] : null };
 }
 
-async function loadMedia(offset = page.offset) {
+async function loadMedia(offset = page.offset, preferredGroup) {
   clearTimeout(searchTimer);
   const request = ++mediaRequest;
   const filters = mediaFilters();
+  if (preferredGroup !== undefined) filters.game = preferredGroup;
   try {
     const next = await api.invoke('media-page', { ...filters, offset, facets: libraryOpen,
       selected: [...selected.keys()], limit: libraryOpen ? PAGE_SIZE : HOME_CLIPS });
     if (request !== mediaRequest) return;
     if (libraryOpen) {
-      renderGameFilter(next.games);
+      renderGameFilter(next.games, preferredGroup);
       renderTagFilter(next.tags);
       if (filters.game !== $('library-game').value || filters.tag !== $('library-tag').value) return loadMedia(0);
     }
@@ -2038,7 +2039,7 @@ function fillForm() {
   ensureOption($('clipAfterSeconds'), settings.clipAfterSeconds, `${settings.clipAfterSeconds} seconds`);
   ensureOption($('cameraSize'), settings.cameraSize, `${settings.cameraSize}%`);
   ensureOption($('lowSpaceWarnGb'), settings.lowSpaceWarnGb, `${settings.lowSpaceWarnGb} GB`);
-  for (const k of ['clipAfterSeconds', 'cameraCorner', 'cameraSize', 'lowSpaceWarnGb']) $(k).value = settings[k];
+  for (const k of ['clipAfterSeconds', 'cameraCorner', 'cameraSize', 'lowSpaceWarnGb', 'groupBy']) $(k).value = settings[k];
   bindTalkKey($('pushToTalkKey'));
   $('remotePort').value = settings.remotePort;
   renderCamera();
@@ -2122,7 +2123,7 @@ function readForm() {
   settings.bufferSeconds = Math.round(Number($('bufferMinutes').value) * 60);
   settings.replayRamMb = Math.trunc(Number($('replayRamMb').value));
   for (const k of SWITCHES) settings[k] = $(k).checked;
-  for (const k of ['quality', 'resolution', 'frameRate', 'codec', 'encoderPreset', 'encoder', 'cameraCorner']) settings[k] = $(k).value;
+  for (const k of ['quality', 'resolution', 'frameRate', 'codec', 'encoderPreset', 'encoder', 'cameraCorner', 'groupBy']) settings[k] = $(k).value;
   for (const k of ['clipAfterSeconds', 'cameraSize', 'lowSpaceWarnGb']) settings[k] = Number($(k).value);
   settings.remotePort = Math.round(Number($('remotePort').value)) || settings.remotePort;
   settings.cameraDevice = $('cameraDevice').value || settings.cameraDevice;
@@ -2312,6 +2313,7 @@ $('library-game').onchange = () => {
 $('rename-source').onclick = () => {
   $('source-name').value = $('library-game').value;
   $('rename-source-form').hidden = false;
+  $('source-name').focus();
   $('source-name').select();
 };
 $('cancel-source-name').onclick = () => { $('rename-source-form').hidden = true; };
@@ -2321,10 +2323,11 @@ $('rename-source-form').onsubmit = async (event) => {
   const name = $('source-name').value.trim();
   $('save-source-name').disabled = true;
   try {
-    await api.invoke('rename-source', { source, name });
+    const savedName = await api.invoke('rename-source', { source, name });
     $('rename-source-form').hidden = true;
-    await loadMedia(0);
-    showBanner('Group name saved. Use Tools to move existing files into its folder.', 'good');
+    await loadMedia(0, $('library-game').value === source ? savedName : undefined);
+    if (libraryOpen) loadSessionHistory();
+    showBanner(`Group renamed to ${savedName}. Use Tools to move existing files into its folder.`, 'good');
   } catch (error) { showBanner(errorText(error), 'bad'); }
   finally { $('save-source-name').disabled = false; }
 };
@@ -2438,7 +2441,7 @@ $('cleanMicSwitch').onchange = () => api.invoke('toggle-clean-mic').catch(() => 
 $('marker').onclick = () => api.invoke('add-marker').catch(() => undefined);
 $('screenshot').onclick = () => api.invoke('screenshot').catch(() => undefined);
 for (const id of ['recordSplit', 'gameAudio','gameAudioOwnTrack', 'encoder', 'toastEnabled', 'beepEnabled', 'startMinimized', 'closeToTray', 'launchOnStartup',
-  'clipAfterSeconds', 'extendOnDoublePress', 'bufferOnlyInGames', 'verticalFaceCam', 'pushToTalk', 'gameFolders', 'keepTagged', 'lowSpaceWarnGb', 'cameraCorner', 'cameraSize', 'verticalMode', 'evenAudio']) $(id).onchange = () => scheduleSave();
+  'clipAfterSeconds', 'extendOnDoublePress', 'bufferOnlyInGames', 'verticalFaceCam', 'pushToTalk', 'gameFolders', 'keepTagged', 'lowSpaceWarnGb', 'groupBy', 'cameraCorner', 'cameraSize', 'verticalMode', 'evenAudio']) $(id).onchange = () => scheduleSave();
 $('cameraEnabled').onchange = () => { renderCamera(); scheduleSave(); };
 $('verticalMode').addEventListener('change', () => { renderCamera(); renderSummary(); });
 $('remoteStreamDeck').onchange = () => { remote.on = $('remoteStreamDeck').checked; renderRemote(); scheduleSave(); };

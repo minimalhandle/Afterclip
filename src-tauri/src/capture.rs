@@ -236,6 +236,7 @@ impl CaptureManager {
             let blocked = app.blocked_by_elevation;
             let exe = app.exe.to_lowercase();
             engine.set_game(Some(name.clone()));
+            engine.set_program(Some(exe.clone()));
             self.publish(on_change, |s| {
                 s.mode = "detecting";
                 s.app = Some(name);

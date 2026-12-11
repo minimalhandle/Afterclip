@@ -89,11 +89,32 @@ pub(crate) fn original_source<'a>(path: &'a Path, name: &'a str, remembered: Opt
     }
 }
 
-pub(crate) fn source_group(settings: &Settings, source: &str) -> String {
+pub(crate) fn source_group(settings: &Settings, library: &LibraryData, source: &str) -> String {
     if let Some(name) = settings.source_names.get(&source.to_lowercase()) { return name.clone(); }
     let stripped = engine::game_label(source);
+    if settings.groups_by_program() {
+        if let Some(program) = library.program_name(&stripped) {
+            return settings.source_name(program).to_string();
+        }
+    }
     let source = if stripped != source && settings.knows_card_name(source) { source } else { &stripped };
     settings.source_name(source).to_string()
+}
+
+/// Remembers a window title a game's program showed, so grouping by program can put its clips together.
+pub(crate) fn learn_program(core: &Core, exe: &str, title: &str) {
+    let Ok(title) = clean_file_stem(engine::without_frame_rate(title)) else { return; };
+    let label = engine::game_label(&title);
+    let mut library = core.library.lock().unwrap();
+    if !library.learn_program(exe, &label) {
+        return;
+    }
+    if let Err(error) = library.save(&core.library_file) {
+        core.log_ui(&format!("Could not save the game's window title: {error}"));
+    }
+    core.engine.set_program_names(library.program_names());
+    drop(library);
+    let _ = core.app.emit("library-moved", ());
 }
 
 #[derive(Deserialize)]
@@ -103,20 +124,21 @@ pub struct SourceName {
 }
 
 #[tauri::command(async)]
-pub fn rename_source(core: tauri::State<Shared>, payload: SourceName) -> Result<(), String> {
+pub fn rename_source(core: tauri::State<Shared>, payload: SourceName) -> Result<String, String> {
     let source = payload.source.trim();
     if source.is_empty() { return Err("Choose a library group first.".into()); }
     let name = clean_file_stem(&payload.name)?;
-    apply_settings(&core, |current| {
-        let mut updated = current.clone();
-        for existing in updated.source_names.values_mut().filter(|existing| existing.eq_ignore_ascii_case(source)) {
-            *existing = name.clone();
-        }
-        updated.source_names.insert(source.to_lowercase(), name);
-        Ok(updated)
-    })?;
-    let _ = core.app.emit("library-moved", ());
-    Ok(())
+    let _updating = core.restart_lock.lock().unwrap();
+    let mut settings = core.settings.lock().unwrap();
+    let mut updated = settings.clone();
+    for existing in updated.source_names.values_mut().filter(|existing| existing.eq_ignore_ascii_case(source)) {
+        *existing = name.clone();
+    }
+    updated.source_names.insert(source.to_lowercase(), name.clone());
+    updated.save(&core.settings_file).map_err(|error| format!("Could not save the group name: {error}"))?;
+    core.engine.set_source_names(updated.source_names.clone());
+    *settings = updated;
+    Ok(name)
 }
 
 struct MediaView<'a> {
@@ -135,10 +157,12 @@ struct MediaView<'a> {
 impl<'a> MediaView<'a> {
     fn new(entry: &'a catalogue::FileEntry, library: &'a LibraryData, settings: &Settings, archived: bool, available: bool) -> Self {
         let source = original_source(&entry.path, &entry.name, library.games.get(&entry.name).map(String::as_str));
+        let game = source.map(|name| source_group(settings, library, name))
+            .or_else(|| settings.source_names.get(&game_name(&entry.name, None).to_lowercase()).cloned());
         Self {
             path: &entry.path, name: &entry.name, size: entry.size, mtime: entry.modified, kind: entry.kind,
             favourite: library.favourites.contains(&entry.name), archived, available,
-            game: source.map(|name| source_group(settings, name)),
+            game,
             tags: library.tags.get(&entry.name).map(Vec::as_slice).unwrap_or_default(),
         }
     }
@@ -252,13 +276,31 @@ mod query_tests {
     }
 
     #[test]
+    fn library_groups_a_programs_titles_together_unless_grouping_by_title() {
+        let mut settings = Settings::defaults(Path::new("output"), 1920, 1080);
+        let mut library = LibraryData::default();
+        library.learn_program("larpcity.exe", "Americas LarpCity");
+        library.learn_program("larpcity.exe", "Americas larp");
+        let old = "Americas  larp 58 fps 17.2 msframe 11 drawsframe";
+        assert_eq!(source_group(&settings, &library, old), "Americas LarpCity");
+        assert_eq!(source_group(&settings, &library, "Americas  LarpCity v1.3.0"), "Americas LarpCity");
+        assert_eq!(source_group(&settings, &library, "Veyra 2.2.5"), "Veyra", "a program not seen yet");
+        settings.source_names.insert("americas larpcity".into(), "Larp".into());
+        assert_eq!(source_group(&settings, &library, old), "Larp", "a renamed program group");
+
+        settings.group_by = "title".into();
+        settings.source_names.clear();
+        assert_eq!(source_group(&settings, &library, old), "Americas larp");
+    }
+
+    #[test]
     fn library_groups_old_recordings_and_renamed_sources_with_their_folders() {
         let mut settings = Settings::defaults(Path::new("output"), 1920, 1080);
         settings.capture_card_device = "Elgato 4K X:path".into();
         settings.source_names.insert("veyra".into(), "My Veyra clips".into());
         let group = |file: &str, name: &str, remembered: Option<&str>| {
             let source = original_source(Path::new(file), name, remembered).unwrap();
-            source_group(&settings, source)
+            source_group(&settings, &LibraryData::default(), source)
         };
         assert_eq!(group("Clips/Veyra 2.2.5/Veyra 2.2.5_2026-12-01_00-00-00.mp4",
             "Veyra 2.2.5_2026-12-01_00-00-00.mp4", None), "My Veyra clips");

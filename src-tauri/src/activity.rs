@@ -65,6 +65,7 @@ pub fn capture_incidents(core: tauri::State<Shared>) -> Value {
 pub fn session_history(core: tauri::State<Shared>) -> Value {
     let sessions = core.activity.history.lock().unwrap().sessions.clone();
     let settings = core.settings.lock().unwrap().clone();
+    let library = core.library.lock().unwrap().clone();
     let mut media = media::list_media(&core);
     media.sort_by(|a, b| a.mtime.total_cmp(&b.mtime));
     sessions.iter().map(|session| {
@@ -72,7 +73,7 @@ pub fn session_history(core: tauri::State<Shared>) -> Value {
         let end = media.partition_point(|item| item.mtime <= session.end_ms).max(start);
         let items = &media[start..end];
         let groups: std::collections::BTreeSet<_> = items.iter().map(media::Media::game_name).collect();
-        let name = if groups.len() == 1 { groups.first().unwrap().to_string() } else { media::source_group(&settings, &session.name) };
+        let name = if groups.len() == 1 { groups.first().unwrap().to_string() } else { media::source_group(&settings, &library, &session.name) };
         json!({ "name": name, "startMs": session.start_ms, "endMs": session.end_ms,
             "clips": items.iter().filter(|item| item.kind == "clip").count() })
     }).collect()

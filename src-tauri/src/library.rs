@@ -22,7 +22,23 @@ pub struct LibraryData {
     /// Pairs of overlapping clips someone chose to keep both of, so they aren't suggested again.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub kept_overlaps: BTreeSet<String>,
+    /// The window titles seen for each game program, keyed by its lower-case program file, so clips named after
+    /// different titles of one game can be grouped together.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub programs: BTreeMap<String, Program>,
 }
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Program {
+    /// The group and folder name: the first title seen, without its version or frame rate.
+    pub name: String,
+    /// Every title seen for it, in lower case, the same way.
+    #[serde(default)]
+    pub titles: BTreeSet<String>,
+}
+
+const MAX_PROGRAMS: usize = 500;
+const MAX_PROGRAM_TITLES: usize = 100;
 
 impl LibraryData {
     pub fn load(file: &Path) -> Self {
@@ -61,6 +77,43 @@ impl LibraryData {
             tags.extend(earlier);
             self.set_tags(to, &tags);
         }
+    }
+
+    /// Notes that the program `exe` showed a window titled `title`, already without its version or frame rate.
+    /// True when that's new.
+    pub fn learn_program(&mut self, exe: &str, title: &str) -> bool {
+        let exe = exe.trim().to_lowercase();
+        let title = title.trim();
+        if exe.is_empty() || title.is_empty() || (self.programs.len() >= MAX_PROGRAMS && !self.programs.contains_key(&exe)) {
+            return false;
+        }
+        let program = self.programs.entry(exe).or_insert_with(|| Program { name: title.to_string(), titles: BTreeSet::new() });
+        program.titles.len() < MAX_PROGRAM_TITLES && program.titles.insert(title.to_lowercase())
+    }
+
+    /// Adds programs from a backup. A program this PC already knows keeps its name, so a restore renames no group.
+    pub fn merge_programs(&mut self, programs: BTreeMap<String, Program>) {
+        for (exe, program) in programs {
+            let exe = exe.to_lowercase();
+            if let Some(known) = self.programs.get_mut(&exe) {
+                let room = MAX_PROGRAM_TITLES.saturating_sub(known.titles.len());
+                let new: Vec<_> = program.titles.into_iter().filter(|title| !known.titles.contains(title)).take(room).collect();
+                known.titles.extend(new);
+            } else if self.programs.len() < MAX_PROGRAMS && !program.name.trim().is_empty() {
+                self.programs.insert(exe, program);
+            }
+        }
+    }
+
+    /// The name of the program known to have shown this title, without its version or frame rate.
+    pub fn program_name(&self, title: &str) -> Option<&str> {
+        let title = title.trim().to_lowercase();
+        self.programs.values().find(|program| program.titles.contains(&title)).map(|program| program.name.as_str())
+    }
+
+    /// Each known program's name, by its lower-case program file.
+    pub fn program_names(&self) -> BTreeMap<String, String> {
+        self.programs.iter().map(|(exe, program)| (exe.clone(), program.name.clone())).collect()
     }
 
     pub fn rename(&mut self, from: &str, to: &str, game: Option<String>) {
@@ -213,6 +266,26 @@ mod tests {
         assert_eq!(library.tags["b.mp4"], ["Funny", "auto", "clutch"]);
         library.carry_over("none.mp4", "c.mp4");
         assert!(!library.favourites.contains("c.mp4") && !library.tags.contains_key("c.mp4"));
+    }
+
+    #[test]
+    fn programs_remember_their_titles_and_keep_their_first_name() {
+        let mut data = LibraryData::default();
+        assert!(data.learn_program("LarpCity.exe", "Americas LarpCity"));
+        assert!(data.learn_program("larpcity.exe", "Americas larp"));
+        assert!(!data.learn_program("larpcity.exe", "AMERICAS LARP"), "titles match whatever their case");
+        assert!(!data.learn_program("", "Nameless"));
+        assert_eq!(data.program_name("americas larp"), Some("Americas LarpCity"));
+        assert_eq!(data.program_name("Veyra"), None);
+
+        let mut restored = LibraryData::default();
+        restored.learn_program("larpcity.exe", "Larp backup name");
+        restored.learn_program("veyra.exe", "Veyra");
+        data.merge_programs(restored.programs);
+        assert_eq!(data.program_name("larp backup name"), Some("Americas LarpCity"), "a known program keeps its name");
+        assert_eq!(data.program_name("veyra"), Some("Veyra"));
+        let saved: LibraryData = serde_json::from_value(serde_json::to_value(&data).unwrap()).unwrap();
+        assert_eq!(saved.programs, data.programs);
     }
 
     #[test]

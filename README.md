@@ -116,7 +116,7 @@ Open **View all**, choose **Screenshots**, and type text visible in a screenshot
 
 **Session history** in **View all** lets you review earlier sessions. Select a session and switch between the Clips, Recordings, and Screenshots tabs to see what was saved during it. Open a recording in **Edit and share** to find its markers.
 
-The library groups media by the same game or capture-device name used for folders. Select a group in **View all** and choose **Rename this group** to set the name used for future folders and library filters.
+The library groups media by game or capture-device name. **Group clips by**, in **Settings > Clips and sharing**, chooses how a game is recognised: **Program** (the default) puts everything from one game's program together, even when its window title changes between versions or shows a frame rate. **Window title** keeps each title separate, leaving out versions and frame rates. Afterclip learns a game's titles while it runs, so older clips join their program's group once it has seen that title. In **View all**, open the **All games** dropdown, choose the game or device, then click **Rename this group**. The new name applies to library filters and future folders when **A folder for each game** is enabled.
 
 ### Tools
 
@@ -206,6 +206,8 @@ To package the Stream Deck plugin yourself, run this, then double-click `streamd
 ```bash
 npm run plugin
 ```
+
+`cargo test` and debug builds work without the packed plugin, and leave it out. Release builds need it.
 
 ## Using it
 

@@ -2518,6 +2518,9 @@ fn main() {
                 deck_talking: AtomicBool::new(false),
 
             });
+            core.engine.set_program_names(core.library.lock().unwrap().program_names());
+            // Weak, because the capture manager belongs to core. Ready before core is managed, for a game already running.
+            let program_core = Arc::downgrade(&core);
             let capture_events = handle.clone();
             let detection_settings = Arc::clone(&shared_settings);
             let profile_settings = Arc::clone(&shared_settings);
@@ -2542,6 +2545,11 @@ fn main() {
                 move || profile_settings.lock().unwrap().game_profiles.iter().map(|p| p.exe.clone()).collect(),
                 move |state| {
                     let _ = capture_events.emit("capture", state);
+                    if state.mode == "detecting" {
+                        if let (Some(title), Some(exe), Some(core)) = (&state.app, &state.exe, program_core.upgrade()) {
+                            media::learn_program(&core, exe, title);
+                        }
+                    }
                     let condition = if state.no_picture || state.no_signal { "card signal lost" }
                         else if state.mode == "fallback" { "game hook fell back to monitor capture" }
                         else { "" };

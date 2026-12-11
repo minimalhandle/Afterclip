@@ -614,6 +614,21 @@ void updateRegion(void *, float)
 		obs_sceneitem_set_visible(g_displayItem, fits);
 }
 
+/** The class:exe part of an OBS window id, which is title:class:exe with colons in each part encoded. */
+std::string windowClassAndExe(const std::string &id)
+{
+	const size_t colon = id.find(':');
+	return colon == std::string::npos ? id : id.substr(colon + 1);
+}
+
+/** The window classes OBS treats as shared by many programs, and so matches by title instead of class. */
+bool genericWindowClass(const std::string &classAndExe)
+{
+	std::string lower = classAndExe.substr(0, classAndExe.find(':'));
+	std::transform(lower.begin(), lower.end(), lower.begin(), [](unsigned char c) { return (char)tolower(c); });
+	return lower.find("chrome") != std::string::npos || lower.find("sdl_app") != std::string::npos;
+}
+
 bool addManualTarget(obs_data_t *target, std::string &error)
 {
 	const bool window = strcmp(obs_data_get_string(target, "kind"), "window") == 0;
@@ -623,16 +638,26 @@ bool addManualTarget(obs_data_t *target, std::string &error)
 	}
 	const char *kind = window ? "window_capture" : "monitor_capture";
 	const char *key = window ? "window" : "monitor_id";
-	const std::string id = obs_data_get_string(target, "id");
+	std::string id = obs_data_get_string(target, "id");
 	obs_properties_t *props = obs_get_source_properties(kind);
 	obs_property_t *choices = props ? obs_properties_get(props, key) : nullptr;
 	bool found = false;
+	std::string sameProgram;
 	for (size_t i = 0; choices && i < obs_property_list_item_count(choices); i++) {
 		const char *value = obs_property_list_item_string(choices, i);
-		if (value && id != "DUMMY" && id == value) {
+		if (!value || id == "DUMMY")
+			continue;
+		if (id == value) {
 			found = true;
 			break;
 		}
+		// A title that changes, such as one with a live frame rate, still finds the same window by class and program.
+		if (window && sameProgram.empty() && windowClassAndExe(id) == windowClassAndExe(value))
+			sameProgram = value;
+	}
+	if (!found && !sameProgram.empty()) {
+		id = sameProgram;
+		found = true;
 	}
 	if (props)
 		obs_properties_destroy(props);
@@ -642,8 +667,9 @@ bool addManualTarget(obs_data_t *target, std::string &error)
 	}
 	obs_data_t *settings = obs_data_create();
 	obs_data_set_string(settings, key, id.c_str());
+	// OBS matches a generic class such as SDL_app by exact title, which a changing title breaks, so those match by program.
 	if (window)
-		obs_data_set_int(settings, "priority", 0);
+		obs_data_set_int(settings, "priority", genericWindowClass(windowClassAndExe(id)) ? 2 : 0);
 	g_display = createSource(kind, "Manual capture", settings);
 	obs_data_release(settings);
 	if (!g_display) {

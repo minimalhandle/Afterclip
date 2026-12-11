@@ -6,6 +6,9 @@ update itself. Each version starts with `## ` and its number. Lines that start w
 ## 1.9.3
 
 - Different versions of the same game now share a folder and a library group. In View all, select a game or device and choose Rename this group to change its library name and the folder used for future saves.
+- Group clips by, in Settings > Clips and sharing, groups the library and game folders by Program or Window title. Program is the default: everything from one game goes together, even when its window title changes. Afterclip learns each title a game shows while it runs, so older clips join their program's group once that title has been seen again.
+- A frame rate shown in a game's window title, such as 58 fps, [58 FPS], 58fps or FPS: 58, is no longer copied into folder and file names, including when the title has no version number. Reorganize existing files in Tools moves files from such folders into the game's folder.
+- A window pinned in Settings > Video as the PC capture target is still found after its title changes, such as a game that shows its frame rate in the title.
 - With game folders on, capture-card clips and recordings go in a folder named after the card, such as Elgato 4K X.
 - Reorganize existing files in Tools previews moves for clips, recordings and screenshots. Applying the moves updates drafts, bookmarks and queued exports. Name conflicts and interrupted recordings are listed for review.
 - Turn on Keep replay when switching sources in Settings > Video to keep up to 30 seconds from the previous source for five minutes. Choose Save previous source replay on the home panel to save it as a clip.

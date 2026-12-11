@@ -46,7 +46,7 @@ const FIELDS = [
   ['controls', 'controllerRecord'], ['controls', 'controllerMic'], ['controls', 'controllerMarker'], ['controls', 'controllerScreenshot'],
   ['controls', 'remoteStreamDeck'], ['controls', 'remotePort', 'remotePort', NUMBER, { settings: { remoteStreamDeck: true }, remote: { on: true, address: 'http://192.168.1.20:4468/?k=key' } }],
   ['clips', 'storageLimitGb', 'storageLimitGb', NUMBER], ['clips', 'deleteAfterDays', 'deleteAfterDays', NUMBER], ['clips', 'keepTagged'],
-  ['clips', 'gameFolders'], ['clips', 'lowSpaceWarnGb', 'lowSpaceWarnGb', NUMBER], ['clips', 'evenAudio'],
+  ['clips', 'gameFolders'], ['clips', 'groupBy', 'groupBy', String], ['clips', 'lowSpaceWarnGb', 'lowSpaceWarnGb', NUMBER], ['clips', 'evenAudio'],
   ['clips', 'verticalFaceCam', 'verticalFaceCam', Boolean, camera], ['clips', 'weeklyReel'],
   ['clips', 'weeklyReelTag', 'weeklyReelTag', (v) => v.replace(/^#/, ''), { settings: { weeklyReel: true } }],
   ['clips', 'uploadUrl'], ['clips', 'uploadToken'], ['clips', 'uploadField'],

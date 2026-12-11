@@ -152,8 +152,9 @@ function installAfterclipMock(config) {
     'dismiss-interrupted-recording': (file) => { state.interrupted = (state.interrupted ?? []).filter((f) => f !== file); },
     'media-page': mediaPage,
     'rename-source': ({ source, name }) => {
+      name = name.replace(/[:/\\<>"|?*%]/g, '').trim();
       for (const item of state.media.filter((item) => gameOf(item) === source)) item.game = name;
-      emit('library-moved', null);
+      return name;
     },
     'audio-choices': () => state.audioChoices,
     'camera-choices': () => state.cameraChoices,

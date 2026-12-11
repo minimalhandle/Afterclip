@@ -769,6 +769,12 @@
         <input id="gameFolders" class="switch" type="checkbox" aria-label="A folder for each game">
       </div>
       <div class="setting">
+        <div class="setting-text"><div class="setting-name">Group clips by</div><div class="setting-desc">Program keeps a game together even when its window title changes. Used for library groups and game folders.</div></div>
+        <select id="groupBy" aria-label="Group clips by">
+          <option value="program">Program</option><option value="title">Window title</option>
+        </select>
+      </div>
+      <div class="setting">
         <div class="setting-text"><div class="setting-name">Low disk space warning</div><div class="setting-desc">Warns you when your save location has less free than this. A recording always stops safely below 2 GB.</div></div>
         <select id="lowSpaceWarnGb" aria-label="Low disk space warning">
           <option value="0">Off</option><option value="5">5 GB</option><option value="10">10 GB</option><option value="20">20 GB</option><option value="50">50 GB</option>

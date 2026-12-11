@@ -29,7 +29,7 @@ function settings() {
     controllerMic: '', controllerRecord: '', controllerScreenshot: '', deleteAfterDays: 0, discordWebhooks: [],
     diskBuffer: false, encoder: 'auto', encoderPreset: 'p3', evenAudio: true, extendOnDoublePress: true, fps: 60,
     frameRate: '60', freeMemoryInGames: true, gameAudio: true, gameAudioOwnTrack: false, gameAudioVolume: 1,
-    gameFolders: false,
+    gameFolders: false, groupBy: 'program',
     sourceNames: {},
     keepSwitchReplay: false,
     gameProfiles: [{ exe: 'skylinedrift.exe', name: 'Skyline Drift', autoRecord: true }],

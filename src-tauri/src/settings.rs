@@ -271,6 +271,9 @@ pub struct Settings {
     pub vertical_face_cam: bool,
     /// Saves into a folder for each game, inside Clips, Recordings and Screenshots.
     pub game_folders: bool,
+    /// "program" groups the library and game folders by the game's program file, so every window title it shows lands
+    /// together. "title" groups them by window title, with versions and frame-rate readouts left out.
+    pub group_by: String,
     #[serde(default)]
     pub source_names: BTreeMap<String, String>,
     #[serde(default)]
@@ -439,6 +442,7 @@ impl Settings {
             camera_size: 22,
             vertical_face_cam: true,
             game_folders: false,
+            group_by: "program".into(),
             source_names: BTreeMap::new(),
             keep_switch_replay: false,
             low_space_warn_gb: 10.0,
@@ -510,6 +514,10 @@ impl Settings {
     pub fn card(&self) -> Option<(&str, &str)> {
         (self.records_card() && !self.test_pattern)
             .then_some((self.capture_card_device.as_str(), self.capture_card_audio.as_str()))
+    }
+
+    pub(crate) fn groups_by_program(&self) -> bool {
+        self.group_by != "title"
     }
 
     pub(crate) fn source_name<'a>(&'a self, source: &'a str) -> &'a str {
@@ -675,6 +683,9 @@ impl Settings {
     }
 
     pub fn sanitized(mut self) -> Self {
+        if self.group_by != "title" {
+            self.group_by = "program".into();
+        }
         self.source_names.retain(|key, name| !key.is_empty() && crate::library::clean_file_stem(name).as_ref() == Ok(name));
         for device in std::iter::once(self.capture_card_device.as_str())
             .chain(self.capture_presets.iter().map(|preset| preset.capture_card_device.as_str()))
